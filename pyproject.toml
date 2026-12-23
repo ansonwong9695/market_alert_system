@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=65,<71"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "market-alert-system"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "aiosmtplib==3.0.2",
+  "aiosqlite==0.20.0",
+  "fastapi==0.115.0",
+  "httpx==0.27.2",
+  "orjson==3.11.7",
+  "pydantic==2.9.2",
+  "uvicorn==0.32.0",
+  "websockets==15.0.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest==8.3.3"]
+proxy = ["python-socks[asyncio]>=2,<3"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.setuptools.packages.find]
+include = ["backend*"]

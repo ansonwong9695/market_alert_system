@@ -1,0 +1,72 @@
+# 行情预警系统
+
+## 前端本地开发
+
+使用 Node.js 18 或更高版本，在前端目录执行：
+
+```zsh
+cd frontend
+npm install
+npm run dev
+```
+
+打开 `http://127.0.0.1:5173/`。Vite 将 `/v1` 请求代理到 `http://127.0.0.1:8000`，开发时需要 API 服务已经运行。生产构建可用 `npm run build`，产物位于 `frontend/dist/`。
+
+## 本地启动
+
+需要 Python 3.10 或更高版本。若使用 zsh 中配置的 `tarena` 环境，在仓库根目录执行：
+
+```zsh
+tarena
+cp .env.example .env
+```
+
+编辑 `.env`，至少把 `APP_PASSWORD` 改成自己的本地密码。然后在同一个终端载入配置并启动：
+
+```zsh
+set -a
+source .env
+set +a
+python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+若当前 shell 没安装项目依赖，先执行 `python -m pip install -e .`。模板将 Binance REST 请求设为走 HTTPS 代理 `127.0.0.1:7892`，WebSocket 走混合代理 `127.0.0.1:7890`。websockets 会读取系统代理和 `wss_proxy` 环境变量。若你只启用 SOCKS 端口，可将 `.env` 中的 `wss_proxy` 改为 `socks5h://127.0.0.1:7891`，并执行 `python -m pip install -e '.[proxy]'`。
+
+浏览器打开 `http://127.0.0.1:8000/docs` 查看 API，探活地址为 `http://127.0.0.1:8000/healthz`。使用 `.env` 中的账号密码登录。不要用 `localhost` 替代 `127.0.0.1`，因为同源和 CSRF 校验按配置的 `PUBLIC_BASE_URL` 执行。
+
+登录后可调用 `GET /v1/markets/{market_id}/price` 查询指定盘口的最新有效成交价。返回值中的 `price`、`trade_id` 和 `traded_at` 在尚未收到第一笔成交时为 `null`，需要结合 `status` 和 `reason` 判断行情是否可用。`GET /v1/data-health` 仍用于批量查看各盘口的连接和健康状态。
+
+服务启动后会从 Binance USD-M `exchangeInfo` 校验 BTC、ETH、DOGE、SOL、BNB USDT 永续盘口，并连接聚合成交流。网络暂不可用时 API 仍可启动，市场会显示不可用原因并持续重试。
+
+未配置 Bark 时，规则事件仍会保存，通知任务按真实发送失败流程结束。测试通知不会伪造渠道成功状态。响铃和邮件测试需配置对应服务端环境变量。登录、创建规则、修改规则和通知测试的 JSON 请求体已经声明为 Pydantic 模型，打开 `/docs` 后可以直接看到字段和示例。
+
+## SMTP 邮件兜底
+
+在 `.env` 中填写 SMTP 配置。QQ 邮箱示例如下，`SMTP_PASS` 填写邮箱开启 SMTP 后取得的授权码。
+
+```dotenv
+SMTP_HOST=smtp.qq.com
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER='你的QQ邮箱@qq.com'
+SMTP_PASS='你的SMTP授权码'
+MAIL_FROM='你的QQ邮箱@qq.com'
+MAIL_TO='收件邮箱地址'
+```
+
+`SMTP_SECURE=false` 使用 STARTTLS 升级加密，服务端必须支持 STARTTLS。`SMTP_SECURE=true` 在连接建立时直接使用 TLS，通常配合 465 端口。两种方式均校验服务器证书。当前支持单个收件地址。
+
+邮件使用 `aiosmtplib==3.0.2` 异步发送，单次网络操作超时为 4 秒，整次投递最多等待 15 秒。SMTP 直接连接配置的邮件服务器。`HTTPS_PROXY` 和 `wss_proxy` 分别用于 HTTP 与 WebSocket 连接。
+
+配置修改后，在终端停止服务，重新执行 `set -a`、`source .env`、`set +a` 并启动。直接测试邮件时，登录后向 `/v1/notifications/test` 发送 `{"mode":"email"}`，携带会话 Cookie、Origin 和 `X-CSRF-Token`。返回的 `event_id` 可用于查询 `/v1/events/{id}` 的投递状态。SMTP 配置缺失或端口、布尔值无效时，邮件测试返回 `422`。
+
+Bark 初次发送及三次重试耗尽后会通过 SMTP 兜底。`channel_accepted` 表示 SMTP 服务器接收了邮件，实际收件需检查邮箱。真实授权码和实际收件验收仍需在本地完成。
+
+## 测试
+
+```zsh
+tarena
+python -m unittest discover -s tests -v
+```
+
+测试使用隔离的 SQLite 临时文件，不会写入 `data/alerts.db`。

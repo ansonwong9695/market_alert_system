@@ -1,0 +1,1908 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Activity,
+  ArrowRight,
+  Bell,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleHelp,
+  Clock3,
+  Copy,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldCheck,
+  SlidersHorizontal,
+  TrendingDown,
+  TrendingUp,
+  Wifi,
+  X,
+} from "lucide-react";
+
+const API = "/v1";
+type Mode = "normal" | "ring";
+type Market = {
+  id: string;
+  coin: string;
+  symbol: string;
+  availability: string;
+  tick_size: string | null;
+  reason: string | null;
+};
+type Rule = {
+  id: string;
+  version: number;
+  name: string;
+  market_id: string;
+  type: "price_level" | "price_move";
+  parameters: Record<string, string | number | boolean | null>;
+  delivery_mode: Mode;
+  lifecycle: "active" | "paused" | "completed";
+  monitor_status: string;
+  monitor_reason: string | null;
+  created_at: string;
+  updated_at: string;
+};
+type Delivery = {
+  mode: string;
+  final_channel: string | null;
+  fallback_triggered: boolean;
+  status: string;
+  attempt_count: number;
+  last_attempt_at: string | null;
+  accepted_at: string | null;
+  error_code: string | null;
+};
+type Event = {
+  id: string;
+  kind: string;
+  rule_id: string | null;
+  market_id: string | null;
+  title: string;
+  occurred_at: string;
+  created_at: string;
+  delivery: Delivery;
+  rule_snapshot?: Record<string, unknown> | null;
+  evidence?: Record<string, unknown> | null;
+};
+type Health = {
+  market_id: string;
+  status: string;
+  ws_connected: boolean;
+  last_trade: { price: string; traded_at: string; trade_id: string } | null;
+  last_received_at: string | null;
+  last_gap_at: string | null;
+  reason: string | null;
+};
+type Session = { username: string; csrf_token: string; expires_at: string };
+type Page<T> = { items: T[]; page: number; limit: number; total: number };
+type View = "rules" | "events" | "health";
+type Draft = {
+  name: string;
+  market_id: string;
+  type: "price_level" | "price_move";
+  direction: string;
+  target_price: string;
+  lower: string;
+  upper: string;
+  notify_if_inside_on_enable: boolean;
+  window_seconds: string;
+  up_pct: string;
+  down_pct: string;
+  cooldown_seconds: string;
+  delivery_mode: Mode;
+};
+
+const emptyDraft = (marketId = ""): Draft => ({
+  name: "",
+  market_id: marketId,
+  type: "price_level",
+  direction: "up",
+  target_price: "",
+  lower: "",
+  upper: "",
+  notify_if_inside_on_enable: false,
+  window_seconds: "300",
+  up_pct: "",
+  down_pct: "",
+  cooldown_seconds: "60",
+  delivery_mode: "normal",
+});
+const money = (value: unknown, digits = 2) =>
+  value == null || value === ""
+    ? "—"
+    : Number(value).toLocaleString("en-US", {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits,
+      });
+const date = (value: string | null | undefined) =>
+  value
+    ? new Date(value).toLocaleString("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      })
+    : "尚无成交";
+const coinOf = (id: string, markets: Market[]) =>
+  markets.find((market) => market.id === id)?.coin ??
+  id.split(":").pop()?.replace("USDT", "") ??
+  "—";
+const numberLabel = (value: string) => {
+  if (!value) return "…";
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    ? parsed.toLocaleString("en-US", { maximumFractionDigits: 12 })
+    : value;
+};
+const percentLabel = (value: string) => `${value || "…"}%`;
+const generatedRuleName = (draft: Draft, markets: Market[]) => {
+  const coin = coinOf(draft.market_id, markets);
+  if (draft.type === "price_level") {
+    if (draft.direction === "enter_range") {
+      return `${coin} ${numberLabel(draft.lower)}–${numberLabel(draft.upper)} 区间警报`;
+    }
+    return `${coin} ${numberLabel(draft.target_price)} ${draft.direction === "up" ? "向上穿越" : "向下穿越"}警报`;
+  }
+  const movements = [
+    draft.up_pct ? `急涨${percentLabel(draft.up_pct)}` : "",
+    draft.down_pct ? `急跌${percentLabel(draft.down_pct)}` : "",
+  ].filter(Boolean);
+  if (movements.length === 0) movements.push("急涨…", "急跌…");
+  return `${coin} ${movements.join(" ")} 警报`;
+};
+const statusLabel = (value: string) =>
+  ({
+    pending: "等待发送",
+    sending: "发送中",
+    channel_accepted: "渠道已接收",
+    failed: "发送失败",
+    expired: "已过期",
+    live: "实时",
+    stale: "暂时无成交",
+    disconnected: "已断开",
+    unavailable: "不可用",
+    monitoring: "监控中",
+    warming_up: "预热中",
+    data_unavailable: "数据不可用",
+  })[value] ?? value;
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  csrf?: string,
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body) headers.set("Content-Type", "application/json");
+  if (csrf) headers.set("X-CSRF-Token", csrf);
+  const response = await fetch(`${API}${path}`, {
+    ...options,
+    headers,
+    credentials: "same-origin",
+  });
+  if (!response.ok) {
+    let message = `请求失败（${response.status}）`;
+    try {
+      const body = await response.json();
+      message = body.error?.message ?? message;
+    } catch {
+      /* keep status message */
+    }
+    throw new Error(message);
+  }
+  return (response.status === 204 ? undefined : response.json()) as Promise<T>;
+}
+
+function App() {
+  const [session, setSession] = useState<Session | null>(null);
+  const [checking, setChecking] = useState(true);
+  const [view, setView] = useState<View>("rules");
+  const [markets, setMarkets] = useState<Market[]>([]);
+  const [rules, setRules] = useState<Rule[]>([]);
+  const [events, setEvents] = useState<Event[]>([]);
+  const [health, setHealth] = useState<Health[]>([]);
+  const [error, setError] = useState("");
+  const [toast, setToast] = useState("");
+  const [modal, setModal] = useState<"rule" | "event" | null>(null);
+  const [selectedEvent, setSelectedEvent] = useState<Event | null>(null);
+  const [draft, setDraft] = useState<Draft>(emptyDraft());
+  const [editing, setEditing] = useState<Rule | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [filterCoin, setFilterCoin] = useState("");
+  const [filterType, setFilterType] = useState("");
+  const [filterLife, setFilterLife] = useState("");
+  const [testBusy, setTestBusy] = useState("");
+  const [search, setSearch] = useState("");
+
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    window.setTimeout(() => setToast(""), 3200);
+  }, []);
+  const reload = useCallback(async (current: Session) => {
+    setError("");
+    try {
+      const [marketResult, ruleResult, eventResult, healthResult] =
+        await Promise.all([
+          request<{ items: Market[] }>("/markets"),
+          request<Page<Rule>>("/rules?limit=100"),
+          request<Page<Event>>("/events?limit=100"),
+          request<{ items: Health[] }>("/data-health"),
+        ]);
+      setMarkets(marketResult.items);
+      setRules(ruleResult.items);
+      setEvents(eventResult.items);
+      setHealth(healthResult.items);
+      void current;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "读取数据失败");
+    }
+  }, []);
+
+  useEffect(() => {
+    request<Session>("/session")
+      .then((value) => {
+        setSession(value);
+        return reload(value);
+      })
+      .catch(() => undefined)
+      .finally(() => setChecking(false));
+  }, [reload]);
+
+  useEffect(() => {
+    if (!session) return;
+    const timer = window.setInterval(() => {
+      void reload(session);
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [session, reload]);
+
+  useEffect(() => {
+    if (!location.hash.startsWith("#event=")) return;
+    const id = decodeURIComponent(location.hash.slice(7));
+    if (!session) return;
+    request<Event>(`/events/${encodeURIComponent(id)}`)
+      .then((value) => {
+        setSelectedEvent(value);
+        setModal("event");
+      })
+      .catch((cause) =>
+        setError(cause instanceof Error ? cause.message : "事件不存在"),
+      );
+  }, [session]);
+
+  const openCreate = (source?: Rule) => {
+    setEditing(null);
+    if (!source)
+      setDraft(
+        emptyDraft(
+          markets.find((market) => market.availability === "supported")?.id ??
+            markets[0]?.id ??
+            "",
+        ),
+      );
+    else
+      setDraft({
+        ...emptyDraft(source.market_id),
+        name: `${source.name}（副本）`,
+        market_id: source.market_id,
+        type: source.type,
+        direction: String(source.parameters.direction ?? "up"),
+        target_price: String(source.parameters.target_price ?? ""),
+        lower: String(source.parameters.lower ?? ""),
+        upper: String(source.parameters.upper ?? ""),
+        notify_if_inside_on_enable: Boolean(
+          source.parameters.notify_if_inside_on_enable,
+        ),
+        window_seconds: String(source.parameters.window_seconds ?? 300),
+        up_pct:
+          source.parameters.up_pct == null
+            ? ""
+            : String(source.parameters.up_pct),
+        down_pct:
+          source.parameters.down_pct == null
+            ? ""
+            : String(source.parameters.down_pct),
+        cooldown_seconds: String(source.parameters.cooldown_seconds ?? 60),
+        delivery_mode: source.delivery_mode,
+      });
+    setModal("rule");
+  };
+  const openEdit = (rule: Rule) => {
+    setEditing(rule);
+    setDraft({
+      ...emptyDraft(rule.market_id),
+      name: rule.name,
+      type: rule.type,
+      direction: String(rule.parameters.direction ?? "up"),
+      target_price: String(rule.parameters.target_price ?? ""),
+      lower: String(rule.parameters.lower ?? ""),
+      upper: String(rule.parameters.upper ?? ""),
+      notify_if_inside_on_enable: Boolean(
+        rule.parameters.notify_if_inside_on_enable,
+      ),
+      window_seconds: String(rule.parameters.window_seconds ?? 300),
+      up_pct:
+        rule.parameters.up_pct == null ? "" : String(rule.parameters.up_pct),
+      down_pct:
+        rule.parameters.down_pct == null
+          ? ""
+          : String(rule.parameters.down_pct),
+      cooldown_seconds: String(rule.parameters.cooldown_seconds ?? 60),
+      delivery_mode: rule.delivery_mode,
+    });
+    setModal("rule");
+  };
+  const saveRule = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!session) return;
+    setBusy(true);
+    setError("");
+    const parameters =
+      draft.type === "price_level"
+        ? draft.direction === "enter_range"
+          ? {
+              direction: "enter_range",
+              lower: draft.lower,
+              upper: draft.upper,
+              notify_if_inside_on_enable: draft.notify_if_inside_on_enable,
+            }
+          : { direction: draft.direction, target_price: draft.target_price }
+        : {
+            window_seconds: Number(draft.window_seconds),
+            cooldown_seconds: Number(draft.cooldown_seconds),
+            ...(draft.up_pct ? { up_pct: draft.up_pct } : {}),
+            ...(draft.down_pct ? { down_pct: draft.down_pct } : {}),
+          };
+    try {
+      const name = generatedRuleName(draft, markets);
+      if (editing)
+        await request<Rule>(
+          `/rules/${editing.id}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              version: editing.version,
+              name,
+              delivery_mode: draft.delivery_mode,
+              parameters,
+            }),
+          },
+          session.csrf_token,
+        );
+      else
+        await request<Rule>(
+          "/rules",
+          {
+            method: "POST",
+            body: JSON.stringify({
+              name,
+              market_id: draft.market_id,
+              type: draft.type,
+              parameters,
+              delivery_mode: draft.delivery_mode,
+              enabled: true,
+            }),
+          },
+          session.csrf_token,
+        );
+      setModal(null);
+      await reload(session);
+      notify(editing ? "规则已保存" : "规则已创建");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "保存失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const toggleRule = async (rule: Rule) => {
+    if (!session) return;
+    try {
+      await request<Rule>(
+        `/rules/${rule.id}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            version: rule.version,
+            enabled: rule.lifecycle === "paused",
+          }),
+        },
+        session.csrf_token,
+      );
+      await reload(session);
+      notify(rule.lifecycle === "paused" ? "规则已恢复" : "规则已暂停");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "规则状态更新失败");
+    }
+  };
+  const sendTest = async (mode: "normal" | "ring" | "email") => {
+    if (!session) return;
+    setTestBusy(mode);
+    setError("");
+    try {
+      const result = await request<{ event_id: string }>(
+        "/notifications/test",
+        { method: "POST", body: JSON.stringify({ mode }) },
+        session.csrf_token,
+      );
+      await reload(session);
+      const detail = await request<Event>(`/events/${result.event_id}`);
+      setSelectedEvent(detail);
+      setModal("event");
+      notify("测试通知已进入发送队列");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "通知测试失败");
+    } finally {
+      setTestBusy("");
+    }
+  };
+  const openEvent = async (item: Event) => {
+    try {
+      const detail = await request<Event>(`/events/${item.id}`);
+      setSelectedEvent(detail);
+      setModal("event");
+      history.replaceState(null, "", `#event=${encodeURIComponent(item.id)}`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "事件不存在");
+    }
+  };
+  const logout = async () => {
+    if (!session) return;
+    try {
+      await request<void>("/session", { method: "DELETE" }, session.csrf_token);
+    } finally {
+      setSession(null);
+    }
+  };
+  const filteredRules = useMemo(
+    () =>
+      rules.filter(
+        (rule) =>
+          (!filterCoin || coinOf(rule.market_id, markets) === filterCoin) &&
+          (!filterType || rule.type === filterType) &&
+          (!filterLife || rule.lifecycle === filterLife) &&
+          (!search || rule.name.toLowerCase().includes(search.toLowerCase())),
+      ),
+    [rules, markets, filterCoin, filterType, filterLife, search],
+  );
+  const supported = markets.filter(
+    (market) => market.availability === "supported",
+  );
+
+  if (checking)
+    return (
+      <div className="boot">
+        <div className="brand-mark">
+          <Activity size={20} />
+        </div>
+        <span>正在连接行情工作台</span>
+      </div>
+    );
+  if (!session)
+    return (
+      <Login
+        onLogin={(value) => {
+          setSession(value);
+          void reload(value);
+        }}
+      />
+    );
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <a className="brand" href="#top">
+          <span className="brand-mark">
+            <Activity size={19} strokeWidth={2.4} />
+          </span>
+          <span>
+            行情预警<span className="brand-light">工作台</span>
+          </span>
+        </a>
+        <div className="side-label">工作区</div>
+        <nav className="side-nav" aria-label="主导航">
+          <NavButton
+            active={view === "rules"}
+            onClick={() => setView("rules")}
+            icon={<LayoutDashboard size={18} />}
+            label="规则管理"
+            count={rules.filter((rule) => rule.lifecycle === "active").length}
+          />
+          <NavButton
+            active={view === "events"}
+            onClick={() => setView("events")}
+            icon={<Clock3 size={18} />}
+            label="触发事件"
+          />
+          <NavButton
+            active={view === "health"}
+            onClick={() => setView("health")}
+            icon={<Activity size={18} />}
+            label="行情与通知"
+          />
+        </nav>
+        <div className="sidebar-bottom">
+          <div className="connection-chip">
+            <span className="pulse-dot" />
+            <span>Binance 永续行情</span>
+            <ChevronDown size={14} />
+          </div>
+          <div className="account">
+            <div className="avatar">
+              {session.username.slice(0, 1).toUpperCase()}
+            </div>
+            <div className="account-copy">
+              <strong>{session.username}</strong>
+              <span>个人工作区</span>
+            </div>
+            <button
+              className="icon-button"
+              aria-label="退出登录"
+              title="退出登录"
+              onClick={() => void logout()}
+            >
+              <LogOut size={17} />
+            </button>
+          </div>
+        </div>
+      </aside>
+      <main className="main-area">
+        <header className="mobile-top">
+          <button
+            className="icon-button"
+            aria-label="打开导航"
+            onClick={() => document.body.classList.toggle("nav-open")}
+          >
+            <Menu size={20} />
+          </button>
+          <span className="mobile-brand">
+            <span className="brand-mark">
+              <Activity size={17} />
+            </span>
+            行情预警
+          </span>
+          <button
+            className="icon-button"
+            aria-label="刷新数据"
+            onClick={() => void reload(session)}
+          >
+            <RefreshCw size={17} />
+          </button>
+        </header>
+        {error && (
+          <div className="error-banner" role="alert">
+            <CircleHelp size={17} />
+            <span>{error}</span>
+            <button aria-label="关闭提示" onClick={() => setError("")}>
+              <X size={16} />
+            </button>
+          </div>
+        )}
+        {view === "rules" && (
+          <section className="page-wrap">
+            <div className="page-heading">
+              <div>
+                <div className="heading-line">
+                  <h1>规则管理</h1>
+                  <span className="live-label">
+                    <i />
+                    实时行情
+                  </span>
+                </div>
+                <p>管理价格提醒，查看正在监控的市场状态。</p>
+              </div>
+              <button className="primary-button" onClick={() => openCreate()}>
+                <Plus size={17} />
+                新建规则
+              </button>
+            </div>
+            <MarketStrip markets={markets} health={health} />
+            <section className="content-panel rules-panel">
+              <div className="panel-heading">
+                <div>
+                  <h2>预警规则</h2>
+                  <span className="result-count">
+                    {filteredRules.length} 条规则
+                  </span>
+                </div>
+                <div className="toolbar">
+                  <label className="search-box">
+                    <Search size={16} />
+                    <input
+                      value={search}
+                      onChange={(event) => setSearch(event.target.value)}
+                      placeholder="搜索规则"
+                    />
+                  </label>
+                  <FilterSelect
+                    value={filterCoin}
+                    label="币种"
+                    onChange={setFilterCoin}
+                    options={[
+                      ["", "全部币种"],
+                      ...["BTC", "ETH", "DOGE", "SOL", "BNB"].map(
+                        (coin) => [coin, coin] as [string, string],
+                      ),
+                    ]}
+                  />
+                  <FilterSelect
+                    value={filterType}
+                    label="类型"
+                    onChange={setFilterType}
+                    options={[
+                      ["", "全部类型"],
+                      ["price_level", "到价提醒"],
+                      ["price_move", "急涨急跌"],
+                    ]}
+                  />
+                  <FilterSelect
+                    value={filterLife}
+                    label="状态"
+                    onChange={setFilterLife}
+                    options={[
+                      ["", "全部状态"],
+                      ["active", "监控中"],
+                      ["paused", "已暂停"],
+                      ["completed", "已完成"],
+                    ]}
+                  />
+                </div>
+              </div>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>规则</th>
+                      <th>市场</th>
+                      <th>触发条件</th>
+                      <th>行情状态</th>
+                      <th>通知</th>
+                      <th>生命周期</th>
+                      <th>
+                        <span className="sr-only">操作</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredRules.map((rule) => (
+                      <RuleRow
+                        key={rule.id}
+                        rule={rule}
+                        markets={markets}
+                        onEdit={() => openEdit(rule)}
+                        onCopy={() => openCreate(rule)}
+                        onToggle={() => void toggleRule(rule)}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+                {filteredRules.length === 0 && (
+                  <EmptyState
+                    title="没有匹配的规则"
+                    detail="调整筛选条件，或创建一条新规则。"
+                    action={
+                      <button
+                        className="text-button"
+                        onClick={() => openCreate()}
+                      >
+                        <Plus size={15} />
+                        新建规则
+                      </button>
+                    }
+                  />
+                )}
+              </div>
+              <div className="panel-foot">
+                <span>仅监控 Binance USDT 线性永续最新成交价</span>
+                <button
+                  className="quiet-button"
+                  onClick={() => void reload(session)}
+                >
+                  <RefreshCw size={14} />
+                  刷新数据
+                </button>
+              </div>
+            </section>
+            <footer className="page-foot">
+              <ShieldCheck size={15} />
+              只读公开行情，不连接交易账户或下单接口
+            </footer>
+          </section>
+        )}
+        {view === "events" && (
+          <EventsPage
+            events={events}
+            markets={markets}
+            onOpen={(item) => void openEvent(item)}
+            onRefresh={() => void reload(session)}
+          />
+        )}
+        {view === "health" && (
+          <HealthPage
+            markets={markets}
+            health={health}
+            testBusy={testBusy}
+            onTest={(mode) => void sendTest(mode)}
+            onRefresh={() => void reload(session)}
+          />
+        )}
+      </main>
+      <nav className="mobile-nav" aria-label="移动导航">
+        <NavButton
+          active={view === "rules"}
+          onClick={() => setView("rules")}
+          icon={<LayoutDashboard size={19} />}
+          label="规则"
+        />
+        <NavButton
+          active={view === "events"}
+          onClick={() => setView("events")}
+          icon={<Clock3 size={19} />}
+          label="事件"
+        />
+        <NavButton
+          active={view === "health"}
+          onClick={() => setView("health")}
+          icon={<Activity size={19} />}
+          label="行情"
+        />
+      </nav>
+      {modal === "rule" && (
+        <RuleModal
+          draft={draft}
+          setDraft={setDraft}
+          markets={markets}
+          supported={supported}
+          editing={editing}
+          busy={busy}
+          onClose={() => setModal(null)}
+          onSave={(event) => void saveRule(event)}
+        />
+      )}
+      {modal === "event" && selectedEvent && (
+        <EventModal
+          event={selectedEvent}
+          markets={markets}
+          onClose={() => {
+            setModal(null);
+            history.replaceState(null, "", location.pathname + location.search);
+          }}
+        />
+      )}
+      {toast && (
+        <div className="toast" role="status">
+          <Check size={16} />
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NavButton({
+  active,
+  onClick,
+  icon,
+  label,
+  count,
+}: {
+  active: boolean;
+  onClick: () => void;
+  icon: React.ReactNode;
+  label: string;
+  count?: number;
+}) {
+  return (
+    <button
+      className={`nav-item${active ? " active" : ""}`}
+      onClick={onClick}
+      aria-current={active ? "page" : undefined}
+    >
+      <span className="nav-icon">{icon}</span>
+      <span>{label}</span>
+      {count !== undefined && <span className="nav-count">{count}</span>}
+    </button>
+  );
+}
+function Login({ onLogin }: { onLogin: (session: Session) => void }) {
+  const [username, setUsername] = useState("admin");
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const value = await request<Session>("/session", {
+        method: "POST",
+        body: JSON.stringify({ username, password }),
+      });
+      onLogin(value);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "登录失败");
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <main className="login-page">
+      <div className="login-brand">
+        <span className="brand-mark">
+          <Activity size={20} />
+        </span>
+        行情预警工作台
+      </div>
+      <section className="login-card">
+        <div className="login-icon">
+          <ShieldCheck size={23} />
+        </div>
+        <h1>登录工作台</h1>
+        <p>登录后管理规则并查看行情状态。</p>
+        <form onSubmit={(event) => void submit(event)}>
+          <label className="form-field">
+            用户名
+            <input
+              autoComplete="username"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              required
+            />
+          </label>
+          <label className="form-field">
+            密码
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              required
+            />
+          </label>
+          {error && (
+            <div className="form-error" role="alert">
+              {error}
+            </div>
+          )}
+          <button className="primary-button login-submit" disabled={busy}>
+            {busy ? "正在登录…" : "登录"}
+            <ArrowRight size={17} />
+          </button>
+        </form>
+      </section>
+      <div className="login-caption">
+        <Wifi size={15} />
+        安全连接 · Binance USDT 永续
+      </div>
+    </main>
+  );
+}
+function MarketStrip({
+  markets,
+  health,
+}: {
+  markets: Market[];
+  health: Health[];
+}) {
+  const preferred = ["BTC", "ETH"]
+    .map((coin) => markets.find((item) => item.coin === coin))
+    .filter((item): item is Market => Boolean(item));
+  return (
+    <section className="market-strip">
+      <div className="strip-head">
+        <span>行情概览</span>
+        <span className="source-name">
+          <span className="pulse-dot" />
+          Binance USDT 永续
+        </span>
+      </div>
+      <div className="quote-grid">
+        {preferred.map((market) => {
+          const item = health.find((row) => row.market_id === market.id);
+          return (
+            <div className="quote" key={market.id}>
+              <Coin coin={market.coin} />
+              <div className="quote-main">
+                <strong>{market.symbol}</strong>
+                <span>最新成交价</span>
+              </div>
+              <div className="quote-price">
+                <strong>
+                  {money(
+                    item?.last_trade?.price,
+                    market.coin === "BTC" ? 1 : 2,
+                  )}
+                </strong>
+                <span
+                  className={`mini-status ${item?.status === "live" ? "live" : "warning"}`}
+                >
+                  <i />
+                  {statusLabel(item?.status ?? "unavailable")}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+        {preferred.length === 0 && (
+          <div className="quote-placeholder">等待盘口目录加载</div>
+        )}
+        <div className="strip-action">
+          <Activity size={18} />
+          <div>
+            <strong>
+              {health.filter((item) => item.status === "live").length}{" "}
+              个盘口实时
+            </strong>
+            <span>{markets.length} 个候选盘口</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+function Coin({ coin }: { coin: string }) {
+  return (
+    <span className={`coin-badge ${coin.toLowerCase()}`}>
+      {coin.slice(0, 1)}
+    </span>
+  );
+}
+function FilterSelect({
+  value,
+  label,
+  options,
+  onChange,
+}: {
+  value: string;
+  label: string;
+  options: [string, string][];
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="select-wrap">
+      <span className="sr-only">{label}</span>
+      <select
+        aria-label={label}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        {options.map(([option, text]) => (
+          <option value={option} key={option}>
+            {text}
+          </option>
+        ))}
+      </select>
+      <ChevronDown size={14} />
+    </label>
+  );
+}
+function RuleRow({
+  rule,
+  markets,
+  onEdit,
+  onCopy,
+  onToggle,
+}: {
+  rule: Rule;
+  markets: Market[];
+  onEdit: () => void;
+  onCopy: () => void;
+  onToggle: () => void;
+}) {
+  const coin = coinOf(rule.market_id, markets);
+  const params = rule.parameters;
+  const condition =
+    rule.type === "price_level"
+      ? params.direction === "enter_range"
+        ? `进入 ${money(params.lower, coin === "BTC" ? 1 : 2)} – ${money(params.upper, coin === "BTC" ? 1 : 2)}`
+        : `${params.direction === "up" ? "上穿" : "下穿"} ${money(params.target_price, coin === "BTC" ? 1 : 2)}`
+      : `${params.window_seconds} 秒内 ${params.up_pct ? `涨幅 ≥ ${params.up_pct}%` : ""}${params.up_pct && params.down_pct ? " / " : ""}${params.down_pct ? `跌幅 ≥ ${params.down_pct}%` : ""}`;
+  return (
+    <tr>
+      <td>
+        <div className="rule-name">
+          <span className="type-mark">
+            {rule.type === "price_level" ? (
+              <SlidersHorizontal size={15} />
+            ) : (
+              <Activity size={15} />
+            )}
+          </span>
+          <div>
+            <strong>{rule.name}</strong>
+            <span>{rule.type === "price_level" ? "到价提醒" : "急涨急跌"}</span>
+          </div>
+        </div>
+      </td>
+      <td>
+        <div className="market-cell">
+          <Coin coin={coin} />
+          <div>
+            <strong>{coin}/USDT</strong>
+            <span>Binance 永续</span>
+          </div>
+        </div>
+      </td>
+      <td>
+        <span className="condition-text">{condition}</span>
+      </td>
+      <td>
+        <StatusPill value={rule.monitor_status} reason={rule.monitor_reason} />
+      </td>
+      <td>
+        <span className={`delivery-mode ${rule.delivery_mode}`}>
+          <Bell size={14} />
+          {rule.delivery_mode === "ring" ? "响铃" : "普通"}
+        </span>
+      </td>
+      <td>
+        <StatusPill value={rule.lifecycle} />
+      </td>
+      <td>
+        <div className="row-actions">
+          <button
+            className="icon-button"
+            title="编辑规则"
+            aria-label={`编辑 ${rule.name}`}
+            disabled={rule.lifecycle === "completed"}
+            onClick={onEdit}
+          >
+            <Settings2 size={16} />
+          </button>
+          <button
+            className="icon-button"
+            title="复制新建"
+            aria-label={`复制 ${rule.name}`}
+            onClick={onCopy}
+          >
+            <Copy size={16} />
+          </button>
+          {rule.lifecycle !== "completed" && (
+            <button
+              className="icon-button"
+              title={rule.lifecycle === "active" ? "暂停规则" : "恢复规则"}
+              aria-label={
+                rule.lifecycle === "active"
+                  ? `暂停 ${rule.name}`
+                  : `恢复 ${rule.name}`
+              }
+              onClick={onToggle}
+            >
+              {rule.lifecycle === "active" ? (
+                <span className="pause-glyph">Ⅱ</span>
+              ) : (
+                <ArrowRight size={16} />
+              )}
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+function StatusPill({
+  value,
+  reason,
+}: {
+  value: string;
+  reason?: string | null;
+}) {
+  const kind = ["active", "live", "monitoring"].includes(value)
+    ? "success"
+    : ["paused", "stale", "warming_up"].includes(value)
+      ? "warning"
+      : ["completed"].includes(value)
+        ? "neutral"
+        : "danger";
+  return (
+    <span className={`status-pill ${kind}`} title={reason ?? undefined}>
+      <i />
+      {statusLabel(value)}
+    </span>
+  );
+}
+function EmptyState({
+  title,
+  detail,
+  action,
+}: {
+  title: string;
+  detail: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="empty-state">
+      <div className="empty-icon">
+        <Search size={19} />
+      </div>
+      <strong>{title}</strong>
+      <span>{detail}</span>
+      {action}
+    </div>
+  );
+}
+function EventsPage({
+  events,
+  markets,
+  onOpen,
+  onRefresh,
+}: {
+  events: Event[];
+  markets: Market[];
+  onOpen: (event: Event) => void;
+  onRefresh: () => void;
+}) {
+  return (
+    <section className="page-wrap">
+      <div className="page-heading">
+        <div>
+          <div className="heading-line">
+            <h1>触发事件</h1>
+            <span className="count-badge">{events.length}</span>
+          </div>
+          <p>查看触发证据与通知投递状态。</p>
+        </div>
+        <button className="secondary-button" onClick={onRefresh}>
+          <RefreshCw size={16} />
+          刷新事件
+        </button>
+      </div>
+      <section className="content-panel">
+        <div className="panel-heading">
+          <div>
+            <h2>事件记录</h2>
+            <span className="result-count">按发生时间倒序</span>
+          </div>
+        </div>
+        {events.length ? (
+          <div className="event-list">
+            {events.map((item) => (
+              <button
+                className="event-row"
+                key={item.id}
+                onClick={() => onOpen(item)}
+              >
+                <span
+                  className={`event-symbol ${item.kind === "notification_test" ? "test" : ""}`}
+                >
+                  {item.kind === "notification_test" ? (
+                    <Bell size={17} />
+                  ) : (
+                    <Activity size={17} />
+                  )}
+                </span>
+                <span className="event-main">
+                  <strong>{item.title}</strong>
+                  <span>
+                    {item.kind === "notification_test"
+                      ? "通知测试"
+                      : `${coinOf(item.market_id ?? "", markets)} · 行情触发`}
+                  </span>
+                </span>
+                <span className="event-time">{date(item.occurred_at)}</span>
+                <StatusPill value={item.delivery.status} />
+                <ChevronRight size={17} className="event-chevron" />
+              </button>
+            ))}
+          </div>
+        ) : (
+          <EmptyState
+            title="还没有触发事件"
+            detail="规则触发或发送通知测试后，记录会显示在这里。"
+          />
+        )}
+        <div className="panel-foot">
+          <span>{events.length} 条事件</span>
+          <span>通知状态每 15 秒更新</span>
+        </div>
+      </section>
+    </section>
+  );
+}
+function HealthPage({
+  markets,
+  health,
+  testBusy,
+  onTest,
+  onRefresh,
+}: {
+  markets: Market[];
+  health: Health[];
+  testBusy: string;
+  onTest: (mode: "normal" | "ring" | "email") => void;
+  onRefresh: () => void;
+}) {
+  return (
+    <section className="page-wrap">
+      <div className="page-heading">
+        <div>
+          <div className="heading-line">
+            <h1>行情与通知</h1>
+            <span className="live-label">
+              <i />
+              运行状态
+            </span>
+          </div>
+          <p>检查盘口连接、最后成交时间，并测试通知通道。</p>
+        </div>
+        <button className="secondary-button" onClick={onRefresh}>
+          <RefreshCw size={16} />
+          刷新状态
+        </button>
+      </div>
+      <div className="health-summary">
+        <div className="health-summary-icon">
+          <Activity size={19} />
+        </div>
+        <div>
+          <strong>
+            {health.filter((item) => item.ws_connected).length
+              ? "行情链路已连接"
+              : "等待行情连接"}
+          </strong>
+          <span>WebSocket 心跳与各盘口成交状态分别显示</span>
+        </div>
+        <span
+          className={`summary-status ${health.some((item) => item.ws_connected) ? "ok" : "idle"}`}
+        >
+          <i />
+          {health.some((item) => item.ws_connected) ? "连接正常" : "未连接"}
+        </span>
+      </div>
+      <section className="content-panel">
+        <div className="panel-heading">
+          <div>
+            <h2>盘口健康</h2>
+            <span className="result-count">Binance USDT 线性永续</span>
+          </div>
+        </div>
+        <div className="health-list">
+          {markets.map((market) => {
+            const item = health.find((row) => row.market_id === market.id);
+            return (
+              <div className="health-row" key={market.id}>
+                <Coin coin={market.coin} />
+                <div className="health-market">
+                  <strong>{market.symbol}</strong>
+                  <span>最新成交价 · tick {market.tick_size ?? "—"}</span>
+                </div>
+                <div className="health-price">
+                  <strong>
+                    {money(
+                      item?.last_trade?.price,
+                      market.coin === "BTC" ? 1 : 2,
+                    )}
+                  </strong>
+                  <span>{date(item?.last_trade?.traded_at)}</span>
+                </div>
+                <StatusPill
+                  value={
+                    market.availability !== "supported"
+                      ? "unavailable"
+                      : (item?.status ?? "disconnected")
+                  }
+                  reason={market.reason ?? item?.reason}
+                />
+                <span className="health-reason">
+                  {market.availability !== "supported"
+                    ? (market.reason ?? "盘口暂不可用")
+                    : (item?.reason ??
+                      (item?.ws_connected ? "连接正常" : "等待成交数据"))}
+                </span>
+              </div>
+            );
+          })}
+          {markets.length === 0 && (
+            <EmptyState
+              title="盘口目录尚未加载"
+              detail="请稍后刷新行情状态。"
+            />
+          )}
+        </div>
+        <div className="panel-foot">
+          <span>最后刷新 {date(new Date().toISOString())}</span>
+          <span>安静时段无成交不会自动判定为断线</span>
+        </div>
+      </section>
+      <section className="content-panel test-panel">
+        <div className="panel-heading">
+          <div>
+            <h2>测试通知</h2>
+            <span className="result-count">测试将生成事件记录</span>
+          </div>
+        </div>
+        <div className="test-options">
+          <div className="test-copy">
+            <span className="test-icon">
+              <Bell size={17} />
+            </span>
+            <div>
+              <strong>确认通知通道可用</strong>
+              <span>发送后可在事件详情查看服务端接收状态。</span>
+            </div>
+          </div>
+          <div className="test-actions">
+            <button
+              className="secondary-button"
+              disabled={Boolean(testBusy)}
+              onClick={() => onTest("normal")}
+            >
+              {testBusy === "normal" ? "发送中…" : "测试普通通知"}
+            </button>
+            <button
+              className="secondary-button"
+              disabled={Boolean(testBusy)}
+              onClick={() => onTest("ring")}
+            >
+              {testBusy === "ring" ? "发送中…" : "测试响铃"}
+            </button>
+            <button
+              className="secondary-button"
+              disabled={Boolean(testBusy)}
+              onClick={() => onTest("email")}
+            >
+              {testBusy === "email" ? "发送中…" : "测试邮件"}
+            </button>
+          </div>
+        </div>
+      </section>
+    </section>
+  );
+}
+function RuleModal({
+  draft,
+  setDraft,
+  markets,
+  supported,
+  editing,
+  busy,
+  onClose,
+  onSave,
+}: {
+  draft: Draft;
+  setDraft: React.Dispatch<React.SetStateAction<Draft>>;
+  markets: Market[];
+  supported: Market[];
+  editing: Rule | null;
+  busy: boolean;
+  onClose: () => void;
+  onSave: (event: React.FormEvent) => void;
+}) {
+  const update = (key: keyof Draft, value: string | boolean) =>
+    setDraft((current) => ({ ...current, [key]: value }));
+  const coin = coinOf(draft.market_id, markets);
+  const availableCoins = markets.filter(
+    (market, index, all) =>
+      all.findIndex((candidate) => candidate.coin === market.coin) === index,
+  );
+  const generatedName = generatedRuleName(draft, markets);
+  const preview =
+    draft.type === "price_level"
+      ? draft.direction === "enter_range"
+        ? `${coin} 首次成交进入 ${draft.lower || "…"}–${draft.upper || "…"} USDT 时提醒一次`
+        : `${coin} 最新成交价${draft.direction === "up" ? "上穿" : "下穿"} ${draft.target_price || "…"} USDT 时提醒一次`
+      : `${coin} 在滚动 ${draft.window_seconds || "…"} 秒内达到设定的涨跌幅时提醒，同方向冷却 ${draft.cooldown_seconds || "0"} 秒`;
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section
+        className="rule-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="rule-modal-title"
+      >
+        <header className="modal-header">
+          <div>
+            <span className="modal-kicker">
+              {editing ? "规则设置" : "创建监控条件"}
+            </span>
+            <h2 id="rule-modal-title">{editing ? "编辑规则" : "新建规则"}</h2>
+          </div>
+          <button className="icon-button" onClick={onClose} aria-label="关闭">
+            <X size={19} />
+          </button>
+        </header>
+        <form onSubmit={onSave}>
+          <div className="modal-body">
+            <div className="form-grid">
+              <label className="form-field">
+                币种
+                <select
+                  autoFocus
+                  value={coin}
+                  onChange={(event) => {
+                    const market = availableCoins.find(
+                      (candidate) => candidate.coin === event.target.value,
+                    );
+                    if (market) update("market_id", market.id);
+                  }}
+                  disabled={Boolean(editing)}
+                  required
+                >
+                  {availableCoins.map((market) => (
+                    <option
+                      key={market.id}
+                      value={market.coin}
+                      disabled={market.availability !== "supported"}
+                    >
+                      {market.coin} ·{" "}
+                      {market.availability === "supported"
+                        ? "可用"
+                        : (market.reason ?? "不可用")}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="form-field">
+                规则类型
+                <select
+                  value={draft.type}
+                  onChange={(event) => update("type", event.target.value)}
+                  disabled={Boolean(editing)}
+                >
+                  <option value="price_level">到价提醒</option>
+                  <option value="price_move">急涨急跌</option>
+                </select>
+              </label>
+            </div>
+            <div className="generated-name">
+              <span>自动生成的规则名称</span>
+              <strong>{generatedName}</strong>
+            </div>
+            {draft.type === "price_level" ? (
+              <>
+                <fieldset className="form-group">
+                  <legend>触发方式</legend>
+                  <div className="choice-row">
+                    <Choice
+                      selected={draft.direction === "up"}
+                      onClick={() => update("direction", "up")}
+                      icon={<TrendingUp size={17} />}
+                      label="向上穿越"
+                    />
+                    <Choice
+                      selected={draft.direction === "down"}
+                      onClick={() => update("direction", "down")}
+                      icon={<TrendingDown size={17} />}
+                      label="向下穿越"
+                    />
+                    <Choice
+                      selected={draft.direction === "enter_range"}
+                      onClick={() => update("direction", "enter_range")}
+                      icon={<SlidersHorizontal size={17} />}
+                      label="进入区间"
+                    />
+                  </div>
+                </fieldset>
+                {draft.direction === "enter_range" ? (
+                  <div className="form-grid">
+                    <label className="form-field">
+                      区间下限（USDT）
+                      <input
+                        inputMode="decimal"
+                        value={draft.lower}
+                        onChange={(event) =>
+                          update("lower", event.target.value)
+                        }
+                        placeholder="97000"
+                        required
+                      />
+                    </label>
+                    <label className="form-field">
+                      区间上限（USDT）
+                      <input
+                        inputMode="decimal"
+                        value={draft.upper}
+                        onChange={(event) =>
+                          update("upper", event.target.value)
+                        }
+                        placeholder="98000"
+                        required
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <label className="form-field">
+                    目标价格（USDT）
+                    <input
+                      inputMode="decimal"
+                      value={draft.target_price}
+                      onChange={(event) =>
+                        update("target_price", event.target.value)
+                      }
+                      placeholder={coin === "BTC" ? "100000" : "3500"}
+                      required
+                    />
+                    <span className="field-hint">
+                      价格需符合该盘口最小变动单位{" "}
+                      {markets.find((item) => item.id === draft.market_id)
+                        ?.tick_size ?? "—"}
+                    </span>
+                  </label>
+                )}
+                {draft.direction === "enter_range" && (
+                  <label className="check-field">
+                    <input
+                      type="checkbox"
+                      checked={draft.notify_if_inside_on_enable}
+                      onChange={(event) =>
+                        update(
+                          "notify_if_inside_on_enable",
+                          event.target.checked,
+                        )
+                      }
+                    />
+                    <span>
+                      <strong>启用时已在区间内也提醒</strong>
+                      <small>仅在创建或重新启用时检查一次</small>
+                    </span>
+                  </label>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="form-grid">
+                  <label className="form-field">
+                    滚动窗口（秒）
+                    <input
+                      type="number"
+                      min="60"
+                      max="3600"
+                      step="1"
+                      value={draft.window_seconds}
+                      onChange={(event) =>
+                        update("window_seconds", event.target.value)
+                      }
+                      required
+                    />
+                  </label>
+                  <label className="form-field">
+                    同方向冷却（秒）
+                    <input
+                      type="number"
+                      min="0"
+                      max="3600"
+                      step="1"
+                      value={draft.cooldown_seconds}
+                      onChange={(event) =>
+                        update("cooldown_seconds", event.target.value)
+                      }
+                      required
+                    />
+                  </label>
+                </div>
+                <div className="form-grid">
+                  <label className="form-field">
+                    急涨阈值（%）
+                    <input
+                      inputMode="decimal"
+                      value={draft.up_pct}
+                      onChange={(event) => update("up_pct", event.target.value)}
+                      placeholder="可选，例如 2"
+                    />
+                  </label>
+                  <label className="form-field">
+                    急跌阈值（%）
+                    <input
+                      inputMode="decimal"
+                      value={draft.down_pct}
+                      onChange={(event) =>
+                        update("down_pct", event.target.value)
+                      }
+                      placeholder="可选，例如 2"
+                    />
+                  </label>
+                </div>
+                <span className="field-hint">
+                  至少设置一个方向。按滚动窗口内的最低价和最高价计算涨跌幅。
+                </span>
+              </>
+            )}
+            <fieldset className="form-group">
+              <legend>通知方式</legend>
+              <div className="choice-row mode-choices">
+                <Choice
+                  selected={draft.delivery_mode === "normal"}
+                  onClick={() => update("delivery_mode", "normal")}
+                  icon={<Bell size={17} />}
+                  label="普通通知"
+                />
+                <Choice
+                  selected={draft.delivery_mode === "ring"}
+                  onClick={() => update("delivery_mode", "ring")}
+                  icon={<Activity size={17} />}
+                  label="响铃约 30 秒"
+                />
+              </div>
+            </fieldset>
+            <div className="natural-preview">
+              <span>提醒条件</span>
+              <p>{preview}</p>
+            </div>
+            {supported.length === 0 && (
+              <div className="form-error">
+                当前没有可配置的盘口，请先检查行情健康状态。
+              </div>
+            )}
+          </div>
+          <footer className="modal-footer">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={onClose}
+            >
+              取消
+            </button>
+            <button
+              className="primary-button"
+              disabled={busy || supported.length === 0}
+            >
+              {busy ? "保存中…" : editing ? "保存修改" : "创建规则"}
+            </button>
+          </footer>
+        </form>
+      </section>
+    </div>
+  );
+}
+function Choice({
+  selected,
+  onClick,
+  icon,
+  label,
+}: {
+  selected: boolean;
+  onClick: () => void;
+  icon: React.ReactNode;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      className={`choice${selected ? " selected" : ""}`}
+      aria-pressed={selected}
+      onClick={onClick}
+    >
+      {icon}
+      <span>{label}</span>
+      {selected && <Check className="choice-check" size={15} />}
+    </button>
+  );
+}
+function EventModal({
+  event,
+  markets,
+  onClose,
+}: {
+  event: Event;
+  markets: Market[];
+  onClose: () => void;
+}) {
+  const evidence = event.evidence ?? {};
+  const snapshot = event.rule_snapshot;
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(cause) => {
+        if (cause.target === cause.currentTarget) onClose();
+      }}
+    >
+      <section
+        className="event-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="event-modal-title"
+      >
+        <header className="modal-header">
+          <div>
+            <span className="modal-kicker">
+              {event.kind === "notification_test" ? "通知测试" : "行情触发"} ·{" "}
+              {date(event.occurred_at)}
+            </span>
+            <h2 id="event-modal-title">{event.title}</h2>
+          </div>
+          <button className="icon-button" onClick={onClose} aria-label="关闭">
+            <X size={19} />
+          </button>
+        </header>
+        <div className="event-modal-body">
+          <section className="detail-section">
+            <h3>触发证据</h3>
+            {event.kind === "notification_test" ? (
+              <p className="detail-muted">
+                该事件由测试通知请求产生，没有行情触发证据。
+              </p>
+            ) : evidence.kind === "price_move" ? (
+              <div className="evidence-grid">
+                <Evidence
+                  label="滚动基准"
+                  value={money(
+                    (evidence.reference as Record<string, unknown> | undefined)
+                      ?.price,
+                  )}
+                />
+                <Evidence
+                  label="触发成交"
+                  value={money(
+                    (evidence.current as Record<string, unknown> | undefined)
+                      ?.price,
+                  )}
+                />
+                <Evidence
+                  label="观察涨跌幅"
+                  value={`${evidence.direction === "down" ? "−" : "+"}${money(evidence.observed_pct, 2)}%`}
+                />
+                <Evidence
+                  label="滚动窗口"
+                  value={`${evidence.window_seconds} 秒`}
+                />
+              </div>
+            ) : (
+              <div className="evidence-grid">
+                <Evidence
+                  label="前一笔成交"
+                  value={money(
+                    (
+                      evidence.previous as
+                        | Record<string, unknown>
+                        | null
+                        | undefined
+                    )?.price,
+                  )}
+                />
+                <Evidence
+                  label="触发成交"
+                  value={money(
+                    (evidence.current as Record<string, unknown> | undefined)
+                      ?.price,
+                  )}
+                />
+                <Evidence
+                  label="触发方向"
+                  value={String(evidence.direction ?? "—")}
+                />
+                <Evidence
+                  label="成交时间"
+                  value={date(
+                    String(
+                      (evidence.current as Record<string, unknown> | undefined)
+                        ?.traded_at ?? "",
+                    ),
+                  )}
+                />
+              </div>
+            )}
+          </section>
+          <section className="detail-section">
+            <h3>规则快照</h3>
+            {snapshot ? (
+              <div className="snapshot-card">
+                <div>
+                  <span>规则名称</span>
+                  <strong>{String(snapshot.name ?? "—")}</strong>
+                </div>
+                <div>
+                  <span>盘口</span>
+                  <strong>
+                    {coinOf(String(snapshot.market_id ?? ""), markets)}/USDT
+                  </strong>
+                </div>
+                <div>
+                  <span>版本</span>
+                  <strong>v{String(snapshot.version ?? "—")}</strong>
+                </div>
+                <div>
+                  <span>通知方式</span>
+                  <strong>
+                    {snapshot.delivery_mode === "ring"
+                      ? "响铃通知"
+                      : "普通通知"}
+                  </strong>
+                </div>
+                <div className="snapshot-condition">
+                  <span>触发配置</span>
+                  <strong>{JSON.stringify(snapshot.parameters ?? {})}</strong>
+                </div>
+              </div>
+            ) : (
+              <p className="detail-muted">测试通知不关联规则和盘口。</p>
+            )}
+          </section>
+          <section className="detail-section">
+            <h3>通知投递</h3>
+            <div className="delivery-card">
+              <div className="delivery-top">
+                <StatusPill value={event.delivery.status} />
+                <span>{event.delivery.attempt_count} 次尝试</span>
+              </div>
+              <div className="delivery-grid">
+                <div>
+                  <span>最终渠道</span>
+                  <strong>
+                    {event.delivery.final_channel === "bark"
+                      ? "Bark"
+                      : event.delivery.final_channel === "email"
+                        ? "邮件"
+                        : "—"}
+                  </strong>
+                </div>
+                <div>
+                  <span>邮件兜底</span>
+                  <strong>
+                    {event.delivery.fallback_triggered ? "已触发" : "未触发"}
+                  </strong>
+                </div>
+                <div>
+                  <span>最近尝试</span>
+                  <strong>{date(event.delivery.last_attempt_at)}</strong>
+                </div>
+                <div>
+                  <span>渠道接收</span>
+                  <strong>{date(event.delivery.accepted_at)}</strong>
+                </div>
+              </div>
+              {event.delivery.error_code && (
+                <div className="delivery-error">
+                  错误代码：{event.delivery.error_code}
+                </div>
+              )}
+            </div>
+            <p className="delivery-note">
+              渠道已接收表示服务方接受请求，不代表手机或邮箱已实际收到。
+            </p>
+          </section>
+          <div className="event-id-line">
+            事件编号 <code>{event.id}</code>
+            <button
+              className="text-button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(event.id);
+              }}
+            >
+              <Copy size={14} />
+              复制编号
+            </button>
+          </div>
+        </div>
+        <footer className="modal-footer">
+          <button className="secondary-button" onClick={onClose}>
+            返回工作台
+          </button>
+          <button
+            className="primary-button"
+            onClick={() => {
+              onClose();
+              history.replaceState(
+                null,
+                "",
+                `${location.pathname}${location.search}`,
+              );
+            }}
+          >
+            完成查看
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
+}
+function Evidence({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="evidence-item">
+      <span>{label}</span>
+      <strong>{value}</strong>
+    </div>
+  );
+}
+
+export default App;
