@@ -388,25 +388,10 @@ svg {
   font-weight: 700;
   flex: none;
 }
-.coin-badge.btc {
-  color: #8a4300;
-  background: #fff0d8;
-}
-.coin-badge.eth {
-  color: #384992;
-  background: #edf0ff;
-}
-.coin-badge.doge {
-  color: #76611b;
-  background: #fff7d9;
-}
-.coin-badge.sol {
-  color: #4a4285;
-  background: #f0edff;
-}
-.coin-badge.bnb {
-  color: #735b00;
-  background: #fff4c5;
+.coin-badge img {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 .quote-main,
 .quote-price {
@@ -685,6 +670,16 @@ td {
   width: 28px;
   height: 29px;
 }
+.condition-frequency {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.delete-rule-button:hover:not(:disabled) {
+  background: var(--red-bg);
+  color: var(--red);
+}
 .pause-glyph {
   font-size: 14px;
   font-weight: 700;
@@ -783,15 +778,27 @@ td {
   display: grid;
   place-items: center;
 }
-.toast {
+.toast-stack {
   position: fixed;
   left: 50%;
   bottom: 28px;
   z-index: 40;
   transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  max-height: 45vh;
+  overflow-y: auto;
+  padding: 4px;
+  pointer-events: none;
+}
+.toast {
   display: flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
   padding: 11px 15px;
   border-radius: 9px;
   background: #1e334e;
@@ -801,6 +808,44 @@ td {
 }
 .toast svg {
   color: #80dbaf;
+}
+.undo-toast {
+  gap: 16px;
+  padding-block: 5px;
+  pointer-events: auto;
+}
+.undo-toast-copy {
+  display: grid;
+  min-width: 0;
+}
+.undo-toast-copy strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.undo-toast-copy span {
+  color: #d0deef;
+  font-size: 11px;
+}
+.undo-countdown {
+  display: inline-block;
+  min-width: 2ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.undo-toast button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #a9d5ff;
+  font-weight: 700;
+}
+.undo-toast button:hover {
+  background: #ffffff1a;
 }
 .mobile-top,
 .mobile-nav {
@@ -1110,6 +1155,9 @@ td {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 7px;
+}
+.direction-choices {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .mode-choices {
   grid-template-columns: 1fr 1fr;
@@ -1442,6 +1490,56 @@ td {
     background: #ffffffed;
     backdrop-filter: blur(12px);
   }
+  .mobile-account {
+    position: relative;
+  }
+  .mobile-account-button,
+  .mobile-top > .icon-button {
+    width: 44px;
+    height: 44px;
+  }
+  .mobile-account-button {
+    border-radius: 50%;
+  }
+  .mobile-account-button[aria-expanded="true"] {
+    background: var(--blue-soft);
+  }
+  .mobile-account-panel {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    width: 180px;
+    max-width: calc(100vw - 28px);
+    padding: 5px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+  .mobile-account-panel > strong {
+    display: block;
+    padding: 8px 9px;
+    border-bottom: 1px solid var(--subtle);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .mobile-account-panel > button {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .mobile-account-panel > button:hover:not(:disabled) {
+    background: var(--soft);
+    color: var(--ink);
+  }
   .mobile-brand {
     display: flex;
     align-items: center;
@@ -1673,18 +1771,15 @@ td {
     grid-column: 2;
     grid-row: 1;
     align-self: start;
+    justify-self: center;
   }
   td:nth-child(5) {
     grid-column: 2;
     grid-row: 2;
-    justify-self: end;
+    align-self: center;
+    justify-self: center;
   }
   td:nth-child(6) {
-    grid-column: 2;
-    grid-row: 3;
-    justify-self: end;
-  }
-  td:nth-child(7) {
     grid-column: 1/-1;
     grid-row: 4;
     border-top: 1px solid #f0f2f6;
@@ -1868,10 +1963,8 @@ td {
   .error-banner {
     top: 60px;
   }
-  .toast {
-    bottom: 76px;
-    max-width: calc(100vw - 28px);
-    white-space: nowrap;
+  .toast-stack {
+    bottom: calc(72px + env(safe-area-inset-bottom));
   }
   .evidence-grid {
     gap: 6px;

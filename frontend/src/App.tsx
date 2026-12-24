@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -11,13 +11,13 @@ import {
   Copy,
   LayoutDashboard,
   LogOut,
-  Menu,
   Plus,
   RefreshCw,
   Search,
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   TrendingDown,
   TrendingUp,
   Wifi,
@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 
 const API = "/v1";
+const DELETE_DELAY_MS = 10_000;
 type Mode = "normal" | "ring";
 type Market = {
   id: string;
@@ -47,6 +48,10 @@ type Rule = {
   monitor_reason: string | null;
   created_at: string;
   updated_at: string;
+};
+type PendingDelete = Pick<Rule, "id" | "name"> & {
+  deadline: number;
+  sending: boolean;
 };
 type Delivery = {
   mode: string;
@@ -79,11 +84,16 @@ type Health = {
   last_gap_at: string | null;
   reason: string | null;
 };
+type LatestPrice = {
+  market_id: string;
+  price: string | null;
+  status: Health["status"];
+  reason: string | null;
+};
 type Session = { username: string; csrf_token: string; expires_at: string };
 type Page<T> = { items: T[]; page: number; limit: number; total: number };
 type View = "rules" | "events" | "health";
 type Draft = {
-  name: string;
   market_id: string;
   type: "price_level" | "price_move";
   direction: string;
@@ -91,6 +101,7 @@ type Draft = {
   lower: string;
   upper: string;
   notify_if_inside_on_enable: boolean;
+  repeat: boolean;
   window_seconds: string;
   up_pct: string;
   down_pct: string;
@@ -99,7 +110,6 @@ type Draft = {
 };
 
 const emptyDraft = (marketId = ""): Draft => ({
-  name: "",
   market_id: marketId,
   type: "price_level",
   direction: "up",
@@ -107,12 +117,56 @@ const emptyDraft = (marketId = ""): Draft => ({
   lower: "",
   upper: "",
   notify_if_inside_on_enable: false,
+  repeat: false,
   window_seconds: "300",
   up_pct: "",
   down_pct: "",
   cooldown_seconds: "60",
   delivery_mode: "normal",
 });
+function draftFromRule(rule: Rule): Draft {
+  return {
+    ...emptyDraft(rule.market_id),
+    type: rule.type,
+    direction: String(rule.parameters.direction ?? "up"),
+    target_price: String(rule.parameters.target_price ?? ""),
+    lower: String(rule.parameters.lower ?? ""),
+    upper: String(rule.parameters.upper ?? ""),
+    notify_if_inside_on_enable:
+      rule.parameters.notify_if_inside_on_enable === true,
+    repeat: rule.parameters.repeat === true,
+    window_seconds: String(rule.parameters.window_seconds ?? 300),
+    up_pct: String(rule.parameters.up_pct ?? ""),
+    down_pct: String(rule.parameters.down_pct ?? ""),
+    cooldown_seconds: String(rule.parameters.cooldown_seconds ?? 60),
+    delivery_mode: rule.delivery_mode,
+  };
+}
+
+function ruleParameters(draft: Draft): Rule["parameters"] {
+  if (draft.type === "price_move") {
+    return {
+      window_seconds: Number(draft.window_seconds),
+      cooldown_seconds: Number(draft.cooldown_seconds),
+      ...(draft.up_pct.trim() ? { up_pct: draft.up_pct.trim() } : {}),
+      ...(draft.down_pct.trim() ? { down_pct: draft.down_pct.trim() } : {}),
+    };
+  }
+  if (draft.direction === "enter_range") {
+    return {
+      direction: draft.direction,
+      lower: draft.lower.trim(),
+      upper: draft.upper.trim(),
+      notify_if_inside_on_enable: draft.notify_if_inside_on_enable,
+      repeat: draft.repeat,
+    };
+  }
+  return {
+    direction: draft.direction,
+    target_price: draft.target_price.trim(),
+    repeat: draft.repeat,
+  };
+}
 const money = (value: unknown, digits = 2) =>
   value == null || value === ""
     ? "—"
@@ -137,19 +191,35 @@ const coinOf = (id: string, markets: Market[]) =>
   "—";
 const numberLabel = (value: string) => {
   if (!value) return "…";
-  const parsed = Number(value);
-  return Number.isFinite(parsed)
-    ? parsed.toLocaleString("en-US", { maximumFractionDigits: 12 })
-    : value;
+  const match = /^\+?(\d*)(?:\.(\d+))?$/.exec(value.trim());
+  if (!match) return value;
+  const [, whole, fraction] = match;
+  const integer = (whole || "0").replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return fraction ? `${integer}.${fraction}` : integer;
 };
+const directionLabel = (value: unknown) =>
+  ({
+    up: "向上穿越",
+    down: "向下穿越",
+    any: "双向穿越",
+    enter_range: "进入区间",
+  })[String(value) as "up" | "down" | "any" | "enter_range"] ?? "—";
+const quoteMarkets = (markets: Market[]) =>
+  ["BTC", "ETH"].flatMap((coin) => {
+    const market = markets.find((item) => item.coin === coin);
+    return market ? [market] : [];
+  });
 const percentLabel = (value: string) => `${value || "…"}%`;
 const generatedRuleName = (draft: Draft, markets: Market[]) => {
   const coin = coinOf(draft.market_id, markets);
   if (draft.type === "price_level") {
     if (draft.direction === "enter_range") {
-      return `${coin} ${numberLabel(draft.lower)}–${numberLabel(draft.upper)} 区间警报`;
+      const name = `${coin} ${numberLabel(draft.lower)}–${numberLabel(draft.upper)} 区间警报`;
+      return name.length <= 80
+        ? name
+        : `${coin} ${draft.lower.trim()}–${draft.upper.trim()} 区间警报`;
     }
-    return `${coin} ${numberLabel(draft.target_price)} ${draft.direction === "up" ? "向上穿越" : "向下穿越"}警报`;
+    return `${coin} ${numberLabel(draft.target_price)} ${directionLabel(draft.direction)}警报`;
   }
   const movements = [
     draft.up_pct ? `急涨${percentLabel(draft.up_pct)}` : "",
@@ -173,7 +243,21 @@ const statusLabel = (value: string) =>
     warming_up: "预热中",
     cooling: "冷却中",
     data_unavailable: "数据不可用",
+    active: "已启用",
+    paused: "已暂停",
+    completed: "已完成",
+    idle: "未运行",
   })[value] ?? value;
+
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
 
 async function request<T>(
   path: string,
@@ -190,25 +274,30 @@ async function request<T>(
   });
   if (!response.ok) {
     let message = `请求失败（${response.status}）`;
+    let code: string | undefined;
     try {
       const body = await response.json();
       message = body.error?.message ?? message;
+      code = body.error?.code;
     } catch {
       /* keep status message */
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status, code);
   }
   return (response.status === 204 ? undefined : response.json()) as Promise<T>;
 }
 
 function App() {
   const [session, setSession] = useState<Session | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [checking, setChecking] = useState(true);
   const [view, setView] = useState<View>("rules");
   const [markets, setMarkets] = useState<Market[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
   const [events, setEvents] = useState<Event[]>([]);
   const [health, setHealth] = useState<Health[]>([]);
+  const [prices, setPrices] = useState<LatestPrice[]>([]);
+  const refreshSequence = useRef(0);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [modal, setModal] = useState<"rule" | "event" | null>(null);
@@ -216,6 +305,10 @@ function App() {
   const [draft, setDraft] = useState<Draft>(emptyDraft());
   const [editing, setEditing] = useState<Rule | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ruleError, setRuleError] = useState("");
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [pendingDeletes, setPendingDeletes] = useState<PendingDelete[]>([]);
+  const deleteTimers = useRef(new Map<string, number>());
   const [filterCoin, setFilterCoin] = useState("");
   const [filterType, setFilterType] = useState("");
   const [filterLife, setFilterLife] = useState("");
@@ -226,7 +319,14 @@ function App() {
     setToast(message);
     window.setTimeout(() => setToast(""), 3200);
   }, []);
-  const reload = useCallback(async (current: Session) => {
+  const clearDeleteTimers = useCallback(() => {
+    for (const timer of deleteTimers.current.values())
+      window.clearTimeout(timer);
+    deleteTimers.current.clear();
+  }, []);
+  useEffect(() => clearDeleteTimers, [clearDeleteTimers]);
+  const reload = useCallback(async () => {
+    const sequence = ++refreshSequence.current;
     setError("");
     try {
       const [marketResult, ruleResult, eventResult, healthResult] =
@@ -236,13 +336,26 @@ function App() {
           request<Page<Event>>("/events?limit=100"),
           request<{ items: Health[] }>("/data-health"),
         ]);
+      if (sequence !== refreshSequence.current) return;
       setMarkets(marketResult.items);
       setRules(ruleResult.items);
       setEvents(eventResult.items);
       setHealth(healthResult.items);
-      void current;
+      const quotes = await Promise.allSettled(
+        quoteMarkets(marketResult.items).map(({ id }) =>
+          request<LatestPrice>(`/markets/${encodeURIComponent(id)}/price`),
+        ),
+      );
+      if (sequence !== refreshSequence.current) return;
+      setPrices(
+        quotes.flatMap((quote) =>
+          quote.status === "fulfilled" ? [quote.value] : [],
+        ),
+      );
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "读取数据失败");
+      if (sequence === refreshSequence.current) {
+        setError(cause instanceof Error ? cause.message : "读取数据失败");
+      }
     }
   }, []);
 
@@ -250,7 +363,7 @@ function App() {
     request<Session>("/session")
       .then((value) => {
         setSession(value);
-        return reload(value);
+        return reload();
       })
       .catch(() => undefined)
       .finally(() => setChecking(false));
@@ -259,7 +372,7 @@ function App() {
   useEffect(() => {
     if (!session) return;
     const timer = window.setInterval(() => {
-      void reload(session);
+      void reload();
     }, 15000);
     return () => window.clearInterval(timer);
   }, [session, reload]);
@@ -280,6 +393,7 @@ function App() {
 
   const openCreate = (source?: Rule) => {
     setEditing(null);
+    setRuleError("");
     if (!source)
       setDraft(
         emptyDraft(
@@ -288,96 +402,60 @@ function App() {
             "",
         ),
       );
-    else
-      setDraft({
-        ...emptyDraft(source.market_id),
-        name: `${source.name}（副本）`,
-        market_id: source.market_id,
-        type: source.type,
-        direction: String(source.parameters.direction ?? "up"),
-        target_price: String(source.parameters.target_price ?? ""),
-        lower: String(source.parameters.lower ?? ""),
-        upper: String(source.parameters.upper ?? ""),
-        notify_if_inside_on_enable: Boolean(
-          source.parameters.notify_if_inside_on_enable,
-        ),
-        window_seconds: String(source.parameters.window_seconds ?? 300),
-        up_pct:
-          source.parameters.up_pct == null
-            ? ""
-            : String(source.parameters.up_pct),
-        down_pct:
-          source.parameters.down_pct == null
-            ? ""
-            : String(source.parameters.down_pct),
-        cooldown_seconds: String(source.parameters.cooldown_seconds ?? 60),
-        delivery_mode: source.delivery_mode,
-      });
+    else setDraft(draftFromRule(source));
     setModal("rule");
   };
   const openEdit = (rule: Rule) => {
     setEditing(rule);
-    setDraft({
-      ...emptyDraft(rule.market_id),
-      name: rule.name,
-      type: rule.type,
-      direction: String(rule.parameters.direction ?? "up"),
-      target_price: String(rule.parameters.target_price ?? ""),
-      lower: String(rule.parameters.lower ?? ""),
-      upper: String(rule.parameters.upper ?? ""),
-      notify_if_inside_on_enable: Boolean(
-        rule.parameters.notify_if_inside_on_enable,
-      ),
-      window_seconds: String(rule.parameters.window_seconds ?? 300),
-      up_pct:
-        rule.parameters.up_pct == null ? "" : String(rule.parameters.up_pct),
-      down_pct:
-        rule.parameters.down_pct == null
-          ? ""
-          : String(rule.parameters.down_pct),
-      cooldown_seconds: String(rule.parameters.cooldown_seconds ?? 60),
-      delivery_mode: rule.delivery_mode,
-    });
+    setRuleError("");
+    setDraft(draftFromRule(rule));
     setModal("rule");
   };
   const saveRule = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!session) return;
+    if (!session || busy) return;
+    const parameters = ruleParameters(draft);
+    if (
+      draft.type === "price_move" &&
+      !parameters.up_pct &&
+      !parameters.down_pct
+    ) {
+      setRuleError("请至少填写一个涨跌阈值。");
+      return;
+    }
     setBusy(true);
-    setError("");
-    const parameters =
-      draft.type === "price_level"
-        ? draft.direction === "enter_range"
-          ? {
-              direction: "enter_range",
-              lower: draft.lower,
-              upper: draft.upper,
-              notify_if_inside_on_enable: draft.notify_if_inside_on_enable,
-            }
-          : { direction: draft.direction, target_price: draft.target_price }
-        : {
-            window_seconds: Number(draft.window_seconds),
-            cooldown_seconds: Number(draft.cooldown_seconds),
-            ...(draft.up_pct ? { up_pct: draft.up_pct } : {}),
-            ...(draft.down_pct ? { down_pct: draft.down_pct } : {}),
-          };
+    setRuleError("");
     try {
       const name = generatedRuleName(draft, markets);
-      if (editing)
+      if (editing) {
+        const previous = ruleParameters(draftFromRule(editing));
+        const conditionsChanged =
+          Object.keys(parameters).some(
+            (key) => parameters[key] !== previous[key],
+          ) || Object.keys(previous).length !== Object.keys(parameters).length;
+        const changes = {
+          ...(name !== editing.name ? { name } : {}),
+          ...(draft.delivery_mode !== editing.delivery_mode
+            ? { delivery_mode: draft.delivery_mode }
+            : {}),
+          ...(conditionsChanged ? { parameters } : {}),
+        };
+        if (!Object.keys(changes).length) {
+          setModal(null);
+          return;
+        }
         await request<Rule>(
-          `/rules/${editing.id}`,
+          `/rules/${encodeURIComponent(editing.id)}`,
           {
             method: "PATCH",
             body: JSON.stringify({
               version: editing.version,
-              name,
-              delivery_mode: draft.delivery_mode,
-              parameters,
+              ...changes,
             }),
           },
           session.csrf_token,
         );
-      else
+      } else {
         await request<Rule>(
           "/rules",
           {
@@ -393,17 +471,33 @@ function App() {
           },
           session.csrf_token,
         );
+      }
       setModal(null);
-      await reload(session);
+      await reload();
       notify(editing ? "规则已保存" : "规则已创建");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "保存失败");
+      if (
+        editing &&
+        cause instanceof ApiError &&
+        (cause.status === 409 || cause.status === 404)
+      ) {
+        await reload();
+        setModal(null);
+        setError(
+          cause.status === 404
+            ? "该规则已被删除。"
+            : "规则状态已变化，列表已刷新。请重新打开规则并确认修改。",
+        );
+      } else {
+        setRuleError(cause instanceof Error ? cause.message : "保存失败");
+      }
     } finally {
       setBusy(false);
     }
   };
   const toggleRule = async (rule: Rule) => {
-    if (!session) return;
+    if (!session || togglingId) return;
+    setTogglingId(rule.id);
     try {
       await request<Rule>(
         `/rules/${rule.id}`,
@@ -416,11 +510,79 @@ function App() {
         },
         session.csrf_token,
       );
-      await reload(session);
+      await reload();
       notify(rule.lifecycle === "paused" ? "规则已恢复" : "规则已暂停");
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "规则状态更新失败");
+      if (
+        cause instanceof ApiError &&
+        (cause.status === 409 || cause.status === 404)
+      ) {
+        await reload();
+        setError(
+          cause.status === 404
+            ? "该规则已被删除。"
+            : "规则状态已变化，列表已刷新。请确认后再操作。",
+        );
+      } else {
+        setError(cause instanceof Error ? cause.message : "规则状态更新失败");
+      }
+    } finally {
+      setTogglingId(null);
     }
+  };
+  const submitDelete = async (rule: Rule, csrf: string) => {
+    setPendingDeletes((current) =>
+      current.map((item) =>
+        item.id === rule.id ? { ...item, sending: true } : item,
+      ),
+    );
+    try {
+      await request<void>(
+        `/rules/${encodeURIComponent(rule.id)}?version=${rule.version}`,
+        { method: "DELETE" },
+        csrf,
+      );
+      setRules((current) => current.filter(({ id }) => id !== rule.id));
+      await reload();
+      notify("规则已删除");
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 404) {
+        setRules((current) => current.filter(({ id }) => id !== rule.id));
+        await reload();
+        notify("该规则已被删除");
+      } else {
+        await reload();
+        setError(
+          cause instanceof ApiError && cause.code === "version_conflict"
+            ? "规则版本已变化，请查看最新规则后重新删除。"
+            : `删除规则失败：${cause instanceof Error ? cause.message : "请稍后重试。"}`,
+        );
+      }
+    } finally {
+      setPendingDeletes((current) =>
+        current.filter(({ id }) => id !== rule.id),
+      );
+    }
+  };
+  const scheduleDelete = (rule: Rule) => {
+    if (!session || deleteTimers.current.has(rule.id)) return;
+    const deadline = performance.now() + DELETE_DELAY_MS;
+    const timer = window.setTimeout(() => {
+      deleteTimers.current.delete(rule.id);
+      void submitDelete(rule, session.csrf_token);
+    }, DELETE_DELAY_MS);
+    deleteTimers.current.set(rule.id, timer);
+    setPendingDeletes((current) => [
+      ...current,
+      { id: rule.id, name: rule.name, deadline, sending: false },
+    ]);
+  };
+  const undoDelete = (id: string) => {
+    const timer = deleteTimers.current.get(id);
+    if (timer === undefined) return;
+    window.clearTimeout(timer);
+    deleteTimers.current.delete(id);
+    setPendingDeletes((current) => current.filter((item) => item.id !== id));
   };
   const sendTest = async (mode: "normal" | "ring" | "email") => {
     if (!session) return;
@@ -432,7 +594,7 @@ function App() {
         { method: "POST", body: JSON.stringify({ mode }) },
         session.csrf_token,
       );
-      await reload(session);
+      await reload();
       const detail = await request<Event>(`/events/${result.event_id}`);
       setSelectedEvent(detail);
       setModal("event");
@@ -454,23 +616,43 @@ function App() {
     }
   };
   const logout = async () => {
-    if (!session) return;
+    if (!session || loggingOut) return;
+    setLoggingOut(true);
+    setError("");
     try {
       await request<void>("/session", { method: "DELETE" }, session.csrf_token);
+    } catch (cause) {
+      if (!(cause instanceof ApiError && cause.status === 401)) {
+        setError(cause instanceof Error ? cause.message : "退出登录失败");
+        return;
+      }
     } finally {
-      setSession(null);
+      setLoggingOut(false);
     }
+    clearDeleteTimers();
+    setPendingDeletes([]);
+    refreshSequence.current++;
+    setSession(null);
   };
   const filteredRules = useMemo(
     () =>
       rules.filter(
         (rule) =>
+          !pendingDeletes.some(({ id }) => id === rule.id) &&
           (!filterCoin || coinOf(rule.market_id, markets) === filterCoin) &&
           (!filterType || rule.type === filterType) &&
           (!filterLife || rule.lifecycle === filterLife) &&
           (!search || rule.name.toLowerCase().includes(search.toLowerCase())),
       ),
-    [rules, markets, filterCoin, filterType, filterLife, search],
+    [
+      rules,
+      pendingDeletes,
+      markets,
+      filterCoin,
+      filterType,
+      filterLife,
+      search,
+    ],
   );
   const supported = markets.filter(
     (market) => market.availability === "supported",
@@ -490,7 +672,7 @@ function App() {
       <Login
         onLogin={(value) => {
           setSession(value);
-          void reload(value);
+          void reload();
         }}
       />
     );
@@ -546,6 +728,7 @@ function App() {
               className="icon-button"
               aria-label="退出登录"
               title="退出登录"
+              disabled={loggingOut}
               onClick={() => void logout()}
             >
               <LogOut size={17} />
@@ -555,13 +738,11 @@ function App() {
       </aside>
       <main className="main-area">
         <header className="mobile-top">
-          <button
-            className="icon-button"
-            aria-label="打开导航"
-            onClick={() => document.body.classList.toggle("nav-open")}
-          >
-            <Menu size={20} />
-          </button>
+          <MobileAccount
+            username={session.username}
+            loggingOut={loggingOut}
+            onLogout={() => void logout()}
+          />
           <span className="mobile-brand">
             <span className="brand-mark">
               <Activity size={17} />
@@ -571,7 +752,7 @@ function App() {
           <button
             className="icon-button"
             aria-label="刷新数据"
-            onClick={() => void reload(session)}
+            onClick={() => void reload()}
           >
             <RefreshCw size={17} />
           </button>
@@ -603,7 +784,7 @@ function App() {
                 新建规则
               </button>
             </div>
-            <MarketStrip markets={markets} health={health} />
+            <MarketStrip markets={markets} health={health} prices={prices} />
             <section className="content-panel rules-panel">
               <div className="panel-heading">
                 <div>
@@ -648,7 +829,7 @@ function App() {
                     onChange={setFilterLife}
                     options={[
                       ["", "全部状态"],
-                      ["active", "监控中"],
+                      ["active", "已启用"],
                       ["paused", "已暂停"],
                       ["completed", "已完成"],
                     ]}
@@ -662,9 +843,8 @@ function App() {
                       <th>规则</th>
                       <th>市场</th>
                       <th>触发条件</th>
-                      <th>行情状态</th>
+                      <th>状态</th>
                       <th>通知</th>
-                      <th>生命周期</th>
                       <th>
                         <span className="sr-only">操作</span>
                       </th>
@@ -679,6 +859,8 @@ function App() {
                         onEdit={() => openEdit(rule)}
                         onCopy={() => openCreate(rule)}
                         onToggle={() => void toggleRule(rule)}
+                        changing={togglingId !== null}
+                        onDelete={() => scheduleDelete(rule)}
                       />
                     ))}
                   </tbody>
@@ -701,10 +883,7 @@ function App() {
               </div>
               <div className="panel-foot">
                 <span>仅监控 Binance USDT 线性永续最新成交价</span>
-                <button
-                  className="quiet-button"
-                  onClick={() => void reload(session)}
-                >
+                <button className="quiet-button" onClick={() => void reload()}>
                   <RefreshCw size={14} />
                   刷新数据
                 </button>
@@ -721,7 +900,7 @@ function App() {
             events={events}
             markets={markets}
             onOpen={(item) => void openEvent(item)}
-            onRefresh={() => void reload(session)}
+            onRefresh={() => void reload()}
           />
         )}
         {view === "health" && (
@@ -730,7 +909,7 @@ function App() {
             health={health}
             testBusy={testBusy}
             onTest={(mode) => void sendTest(mode)}
-            onRefresh={() => void reload(session)}
+            onRefresh={() => void reload()}
           />
         )}
       </main>
@@ -762,7 +941,10 @@ function App() {
           supported={supported}
           editing={editing}
           busy={busy}
-          onClose={() => setModal(null)}
+          error={ruleError}
+          onClose={() => {
+            if (!busy) setModal(null);
+          }}
           onSave={(event) => void saveRule(event)}
         />
       )}
@@ -776,12 +958,124 @@ function App() {
           }}
         />
       )}
-      {toast && (
-        <div className="toast" role="status">
-          <Check size={16} />
-          {toast}
+      {(toast || pendingDeletes.length > 0) && (
+        <div className="toast-stack">
+          {toast && (
+            <div className="toast" role="status">
+              <Check size={16} />
+              {toast}
+            </div>
+          )}
+          {pendingDeletes.map(({ id, name, deadline, sending }) => (
+            <div className="toast undo-toast" key={id}>
+              <span className="undo-toast-copy" role="status">
+                <strong>{name}</strong>
+                {sending ? (
+                  <span>正在删除…</span>
+                ) : (
+                  <DeleteCountdown deadline={deadline} />
+                )}
+              </span>
+              {!sending && (
+                <button
+                  type="button"
+                  aria-label={`撤回删除 ${name}`}
+                  onClick={() => undoDelete(id)}
+                >
+                  撤回
+                </button>
+              )}
+            </div>
+          ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function DeleteCountdown({ deadline }: { deadline: number }) {
+  const [seconds, setSeconds] = useState(() => secondsUntil(deadline));
+
+  useEffect(() => {
+    const timer = window.setInterval(
+      () => setSeconds(secondsUntil(deadline)),
+      1000,
+    );
+    return () => window.clearInterval(timer);
+  }, [deadline]);
+
+  return (
+    <span role="timer" aria-live="off">
+      剩余{" "}
+      <time className="undo-countdown" dateTime={`PT${seconds}S`}>
+        {seconds}
+      </time>{" "}
+      秒
+    </span>
+  );
+}
+
+function secondsUntil(deadline: number) {
+  return Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
+}
+
+function MobileAccount({
+  username,
+  loggingOut,
+  onLogout,
+}: {
+  username: string;
+  loggingOut: boolean;
+  onLogout: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const accountRef = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!accountRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => document.removeEventListener("pointerdown", handlePointerDown);
+  }, [open]);
+
+  return (
+    <div
+      ref={accountRef}
+      className="mobile-account"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && open) {
+          setOpen(false);
+          buttonRef.current?.focus();
+        }
+      }}
+    >
+      <button
+        ref={buttonRef}
+        type="button"
+        className="icon-button mobile-account-button"
+        aria-label="账号选项"
+        aria-expanded={open}
+        aria-controls="mobile-account-panel"
+        onClick={() => setOpen(!open)}
+      >
+        <span className="avatar" aria-hidden="true">
+          {Array.from(username)[0]?.toUpperCase()}
+        </span>
+      </button>
+      <div
+        id="mobile-account-panel"
+        className="mobile-account-panel"
+        hidden={!open}
+      >
+        <strong>{username}</strong>
+        <button type="button" disabled={loggingOut} onClick={onLogout}>
+          <LogOut size={17} />
+          {loggingOut ? "正在退出…" : "退出登录"}
+        </button>
+      </div>
     </div>
   );
 }
@@ -887,13 +1181,13 @@ function Login({ onLogin }: { onLogin: (session: Session) => void }) {
 function MarketStrip({
   markets,
   health,
+  prices,
 }: {
   markets: Market[];
   health: Health[];
+  prices: LatestPrice[];
 }) {
-  const preferred = ["BTC", "ETH"]
-    .map((coin) => markets.find((item) => item.coin === coin))
-    .filter((item): item is Market => Boolean(item));
+  const preferred = quoteMarkets(markets);
   return (
     <section className="market-strip">
       <div className="strip-head">
@@ -905,7 +1199,7 @@ function MarketStrip({
       </div>
       <div className="quote-grid">
         {preferred.map((market) => {
-          const item = health.find((row) => row.market_id === market.id);
+          const quote = prices.find((item) => item.market_id === market.id);
           return (
             <div className="quote" key={market.id}>
               <Coin coin={market.coin} />
@@ -915,16 +1209,14 @@ function MarketStrip({
               </div>
               <div className="quote-price">
                 <strong>
-                  {money(
-                    item?.last_trade?.price,
-                    market.coin === "BTC" ? 1 : 2,
-                  )}
+                  {quote?.price == null ? "—" : numberLabel(quote.price)}
                 </strong>
                 <span
-                  className={`mini-status ${item?.status === "live" ? "live" : "warning"}`}
+                  className={`mini-status ${quote?.status === "live" ? "live" : "warning"}`}
+                  title={quote?.reason ?? market.reason ?? undefined}
                 >
                   <i />
-                  {statusLabel(item?.status ?? "unavailable")}
+                  {quote ? statusLabel(quote.status) : "暂无报价"}
                 </span>
               </div>
             </div>
@@ -947,10 +1239,19 @@ function MarketStrip({
     </section>
   );
 }
+const coinIcons: Partial<Record<string, string>> = {
+  BTC: new URL("./assets/coins/btc.svg", import.meta.url).href,
+  ETH: new URL("./assets/coins/eth.svg", import.meta.url).href,
+  DOGE: new URL("./assets/coins/doge.svg", import.meta.url).href,
+  SOL: new URL("./assets/coins/sol.svg", import.meta.url).href,
+  BNB: new URL("./assets/coins/bnb.svg", import.meta.url).href,
+};
+
 function Coin({ coin }: { coin: string }) {
+  const icon = coinIcons[coin];
   return (
-    <span className={`coin-badge ${coin.toLowerCase()}`}>
-      {coin.slice(0, 1)}
+    <span className={`coin-badge ${coin.toLowerCase()}`} aria-hidden="true">
+      {icon ? <img src={icon} alt="" /> : coin.slice(0, 1)}
     </span>
   );
 }
@@ -983,27 +1284,40 @@ function FilterSelect({
     </label>
   );
 }
+function ruleConditionLabel({ type, parameters }: Rule) {
+  if (type === "price_level") {
+    if (parameters.direction === "enter_range") {
+      return `进入 ${numberLabel(String(parameters.lower))}–${numberLabel(String(parameters.upper))}`;
+    }
+    return `${directionLabel(parameters.direction)} ${numberLabel(String(parameters.target_price))}`;
+  }
+  const thresholds = [];
+  if (parameters.up_pct) thresholds.push(`涨幅 ≥ ${parameters.up_pct}%`);
+  if (parameters.down_pct) thresholds.push(`跌幅 ≥ ${parameters.down_pct}%`);
+  return `${parameters.window_seconds} 秒内 ${thresholds.join(" / ")}`;
+}
+
 function RuleRow({
   rule,
   markets,
   onEdit,
   onCopy,
   onToggle,
+  changing,
+  onDelete,
 }: {
   rule: Rule;
   markets: Market[];
   onEdit: () => void;
   onCopy: () => void;
   onToggle: () => void;
+  changing: boolean;
+  onDelete: () => void;
 }) {
   const coin = coinOf(rule.market_id, markets);
   const params = rule.parameters;
-  const condition =
-    rule.type === "price_level"
-      ? params.direction === "enter_range"
-        ? `进入 ${money(params.lower, coin === "BTC" ? 1 : 2)} – ${money(params.upper, coin === "BTC" ? 1 : 2)}`
-        : `${params.direction === "up" ? "上穿" : "下穿"} ${money(params.target_price, coin === "BTC" ? 1 : 2)}`
-      : `${params.window_seconds} 秒内 ${params.up_pct ? `涨幅 ≥ ${params.up_pct}%` : ""}${params.up_pct && params.down_pct ? " / " : ""}${params.down_pct ? `跌幅 ≥ ${params.down_pct}%` : ""}`;
+  const status =
+    rule.lifecycle === "active" ? rule.monitor_status : rule.lifecycle;
   return (
     <tr>
       <td>
@@ -1031,10 +1345,15 @@ function RuleRow({
         </div>
       </td>
       <td>
-        <span className="condition-text">{condition}</span>
+        <span className="condition-text">{ruleConditionLabel(rule)}</span>
+        {rule.type === "price_level" && (
+          <span className="condition-frequency">
+            {params.repeat === true ? "重复提醒" : "仅提醒一次"}
+          </span>
+        )}
       </td>
       <td>
-        <StatusPill value={rule.monitor_status} reason={rule.monitor_reason} />
+        <StatusPill value={status} reason={rule.monitor_reason} />
       </td>
       <td>
         <span className={`delivery-mode ${rule.delivery_mode}`}>
@@ -1043,15 +1362,12 @@ function RuleRow({
         </span>
       </td>
       <td>
-        <StatusPill value={rule.lifecycle} />
-      </td>
-      <td>
         <div className="row-actions">
           <button
             className="icon-button"
             title="编辑规则"
             aria-label={`编辑 ${rule.name}`}
-            disabled={rule.lifecycle === "completed"}
+            disabled={changing || rule.lifecycle === "completed"}
             onClick={onEdit}
           >
             <Settings2 size={16} />
@@ -1074,6 +1390,7 @@ function RuleRow({
                   : `恢复 ${rule.name}`
               }
               onClick={onToggle}
+              disabled={changing}
             >
               {rule.lifecycle === "active" ? (
                 <span className="pause-glyph">Ⅱ</span>
@@ -1082,6 +1399,16 @@ function RuleRow({
               )}
             </button>
           )}
+          <button
+            type="button"
+            className="icon-button delete-rule-button"
+            title="删除规则"
+            aria-label={`删除 ${rule.name}`}
+            onClick={onDelete}
+            disabled={changing}
+          >
+            <Trash2 size={16} />
+          </button>
         </div>
       </td>
     </tr>
@@ -1108,6 +1435,7 @@ function StatusPill({
     </span>
   );
 }
+
 function EmptyState({
   title,
   detail,
@@ -1363,6 +1691,7 @@ function RuleModal({
   supported,
   editing,
   busy,
+  error,
   onClose,
   onSave,
 }: {
@@ -1372,6 +1701,7 @@ function RuleModal({
   supported: Market[];
   editing: Rule | null;
   busy: boolean;
+  error: string;
   onClose: () => void;
   onSave: (event: React.FormEvent) => void;
 }) {
@@ -1383,11 +1713,12 @@ function RuleModal({
       all.findIndex((candidate) => candidate.coin === market.coin) === index,
   );
   const generatedName = generatedRuleName(draft, markets);
+  const frequency = draft.repeat ? "时提醒，可重复触发" : "时提醒一次";
   const preview =
     draft.type === "price_level"
       ? draft.direction === "enter_range"
-        ? `${coin} 首次成交进入 ${draft.lower || "…"}–${draft.upper || "…"} USDT 时提醒一次`
-        : `${coin} 最新成交价${draft.direction === "up" ? "上穿" : "下穿"} ${draft.target_price || "…"} USDT 时提醒一次`
+        ? `${coin} 成交进入 ${draft.lower || "…"}–${draft.upper || "…"} USDT ${frequency}`
+        : `${coin} 最新成交价${directionLabel(draft.direction)} ${draft.target_price || "…"} USDT ${frequency}`
       : `${coin} 在滚动 ${draft.window_seconds || "…"} 秒内达到设定的涨跌幅时提醒，同方向冷却 ${draft.cooldown_seconds || "0"} 秒`;
   return (
     <div
@@ -1464,7 +1795,7 @@ function RuleModal({
               <>
                 <fieldset className="form-group">
                   <legend>触发方式</legend>
-                  <div className="choice-row">
+                  <div className="choice-row direction-choices">
                     <Choice
                       selected={draft.direction === "up"}
                       onClick={() => update("direction", "up")}
@@ -1476,6 +1807,12 @@ function RuleModal({
                       onClick={() => update("direction", "down")}
                       icon={<TrendingDown size={17} />}
                       label="向下穿越"
+                    />
+                    <Choice
+                      selected={draft.direction === "any"}
+                      onClick={() => update("direction", "any")}
+                      icon={<Activity size={17} />}
+                      label="双向穿越"
                     />
                     <Choice
                       selected={draft.direction === "enter_range"}
@@ -1549,6 +1886,22 @@ function RuleModal({
                     </span>
                   </label>
                 )}
+                <label className="check-field">
+                  <input
+                    type="checkbox"
+                    checked={draft.repeat}
+                    onChange={(event) => update("repeat", event.target.checked)}
+                    aria-describedby="repeat-rule-hint"
+                  />
+                  <span>
+                    <strong>重复提醒</strong>
+                    <small id="repeat-rule-hint">
+                      {draft.direction === "enter_range"
+                        ? "离开区间后再次进入时提醒。关闭时只提醒一次。"
+                        : "每次重新满足穿越条件时提醒。关闭时只提醒一次。"}
+                    </small>
+                  </span>
+                </label>
               </>
             ) : (
               <>
@@ -1635,11 +1988,17 @@ function RuleModal({
                 当前没有可配置的盘口，请先检查行情健康状态。
               </div>
             )}
+            {error && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
           </div>
           <footer className="modal-footer">
             <button
               type="button"
               className="secondary-button"
+              disabled={busy}
               onClick={onClose}
             >
               取消
@@ -1770,7 +2129,7 @@ function EventModal({
                 />
                 <Evidence
                   label="触发方向"
-                  value={String(evidence.direction ?? "—")}
+                  value={directionLabel(evidence.direction)}
                 />
                 <Evidence
                   label="成交时间"
@@ -1810,6 +2169,17 @@ function EventModal({
                       : "普通通知"}
                   </strong>
                 </div>
+                {snapshot.type === "price_level" && (
+                  <div>
+                    <span>提醒频率</span>
+                    <strong>
+                      {(snapshot.parameters as Rule["parameters"] | undefined)
+                        ?.repeat === true
+                        ? "重复提醒"
+                        : "仅提醒一次"}
+                    </strong>
+                  </div>
+                )}
                 <div className="snapshot-condition">
                   <span>触发配置</span>
                   <strong>{JSON.stringify(snapshot.parameters ?? {})}</strong>
