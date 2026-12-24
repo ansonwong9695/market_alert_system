@@ -62,6 +62,50 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(await self.database.event_count(), 2)
 
+    async def test_replayed_price_move_trigger_does_not_enqueue_a_second_job(self):
+        row = await self.database.get_rule("r1")
+        rule = {
+            **dict(row), "id": "move", "type": "price_move",
+            "parameters": {"window_seconds": 60, "up_pct": "5"},
+        }
+        await self.database.save_rule(rule)
+        key = "move:trade-1:up"
+        self.assertTrue(await self.database.create_trigger_event(
+            "evt-original", rule, {"kind": "price_move"}, utc_now(), key,
+        ))
+        self.assertEqual((await self.database.get_rule("move"))["lifecycle"], "active")
+        self.assertFalse(await self.database.create_trigger_event(
+            "evt-replayed", rule, {"kind": "price_move"}, utc_now(), key,
+        ))
+        self.assertEqual([job["id"] for job in await self.database.pending_jobs()], ["evt-original"])
+
+    async def test_initialize_recovers_only_old_completed_price_move_rules(self):
+        row = await self.database.get_rule("r1")
+        move = {
+            **dict(row), "type": "price_move",
+            "parameters": {"window_seconds": 60, "up_pct": "5"},
+        }
+        await self.database.save_rule({**move, "id": "move", "lifecycle": "active"})
+        await self.database.create_trigger_event(
+            "evt-original", {**move, "id": "move"}, {"kind": "price_move"}, utc_now(), "move:trade-1:up",
+        )
+        await self.database.save_rule({**move, "id": "paused", "lifecycle": "paused"})
+        await self.database.save_rule({**move, "id": "deleted", "lifecycle": "completed"})
+        await self.database.delete_rule("deleted", 1)
+        async with self.database.connection() as db:
+            await db.execute("UPDATE rules SET lifecycle='completed' WHERE id IN ('r1', 'move')")
+            await db.commit()
+        snapshot = dict(await self.database.get_event("evt-original"))
+
+        await self.database.initialize()
+        await self.database.initialize()
+        recovered = await self.database.get_rule("move")
+        self.assertEqual((recovered["lifecycle"], recovered["version"]), ("active", 2))
+        self.assertEqual((await self.database.get_rule("r1"))["lifecycle"], "completed")
+        self.assertEqual((await self.database.get_rule("paused"))["lifecycle"], "paused")
+        self.assertIsNone(await self.database.get_rule("deleted"))
+        self.assertEqual(dict(await self.database.get_event("evt-original")), snapshot)
+
     async def test_rule_state_conflict_creates_no_event_or_job(self):
         rule = {"id": "r1", "version": 2, "name": "BTC up", "market_id": "m1", "type": "price_level",
                 "parameters": {"direction": "up", "target_price": "100"}, "delivery_mode": "normal"}

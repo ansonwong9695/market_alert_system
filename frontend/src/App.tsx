@@ -171,6 +171,7 @@ const statusLabel = (value: string) =>
     unavailable: "不可用",
     monitoring: "监控中",
     warming_up: "预热中",
+    cooling: "冷却中",
     data_unavailable: "数据不可用",
   })[value] ?? value;
 
@@ -1095,7 +1096,7 @@ function StatusPill({
 }) {
   const kind = ["active", "live", "monitoring"].includes(value)
     ? "success"
-    : ["paused", "stale", "warming_up"].includes(value)
+    : ["paused", "stale", "warming_up", "cooling"].includes(value)
       ? "warning"
       : ["completed"].includes(value)
         ? "neutral"

@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Deque, List, Optional, Set
+from typing import Any, Deque, List, Optional, Set
+
+
+def completes_on_trigger(rule_type: str, parameters: dict[str, Any]) -> bool:
+    return rule_type == "price_level" and not parameters.get("repeat", False)
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,17 @@ class PriceMoveRule:
             return False
         current_second = self._buckets[-1].second
         return self._buckets[0].second <= current_second - self.window_seconds + 10
+
+    @property
+    def cooldown_deadlines(self) -> dict[str, int]:
+        return {
+            direction: deadline
+            for direction, threshold, deadline in (
+                ("up", self.up_pct, self._up_cooldown_until),
+                ("down", self.down_pct, self._down_cooldown_until),
+            )
+            if threshold is not None
+        }
 
     def reset(self) -> None:
         self._buckets.clear()

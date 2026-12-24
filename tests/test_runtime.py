@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from backend.main import Runtime, _runtime_rule
 from backend.storage import utc_now
@@ -84,6 +85,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.runtime.db.event_count(), 1)
         event = await self.runtime.db.get_event((await self.runtime.db.pending_jobs())[0]["id"])
         self.assertEqual(json.loads(event["evidence"])["direction"], "any")
+
+    async def test_price_move_stays_active_and_enqueues_a_new_event_after_cooldown(self):
+        move = {
+            **self.rule, "id": "move", "type": "price_move",
+            "parameters": {"window_seconds": 60, "up_pct": "5", "down_pct": "5", "cooldown_seconds": 60},
+        }
+        await self.runtime.db.save_rule(move)
+        self.runtime.rules = {"move": move}
+        engine = _runtime_rule(move)
+        self.runtime.engines = {"move": engine}
+
+        for second in range(100, 160):
+            await self.runtime.on_tick("m1", Tick(str(second), Decimal("100"), second * 1000))
+        await self.runtime.on_tick("m1", Tick("first-up", Decimal("110"), 160_000))
+        self.assertEqual((await self.runtime.db.get_rule("move"))["lifecycle"], "active")
+        self.assertIs(self.runtime.engines["move"], engine)
+        self.assertTrue(self.runtime.notifications.wake.is_set())
+
+        await self.runtime.on_tick("m1", Tick("first-down", Decimal("98"), 161_000))
+        await self.runtime.on_tick("m1", Tick("suppressed-up", Decimal("110"), 162_000))
+        self.assertEqual(await self.runtime.db.event_count(), 2)
+        for second in range(163, 221):
+            await self.runtime.on_tick("m1", Tick(str(second), Decimal("100"), second * 1000))
+        self.assertEqual(await self.runtime.db.event_count(), 2)
+
+        await self.runtime.on_tick("m1", Tick("second-up", Decimal("106"), 221_000))
+        jobs = await self.runtime.db.pending_jobs()
+        evidence = [json.loads(job["evidence"]) for job in jobs]
+        directions = {item["current"]["trade_id"]: item["direction"] for item in evidence}
+        self.assertEqual(directions, {"first-up": "up", "first-down": "down", "second-up": "up"})
+        self.assertEqual(self.runtime.rules["move"]["lifecycle"], "active")
+
+    async def test_start_loads_all_active_rules_past_the_api_page_limit(self):
+        for index in range(21):
+            await self.runtime.db.save_rule({**self.rule, "id": f"active-{index}"})
+        await self.runtime.db.save_rule({**self.rule, "id": "paused", "lifecycle": "paused"})
+        self.runtime.rules.clear()
+        self.runtime.engines.clear()
+        with (
+            patch.object(self.runtime.market_data, "run", new_callable=AsyncMock),
+            patch.object(self.runtime.notifications, "run", new_callable=AsyncMock),
+            patch.object(self.runtime, "refresh_health_status", new_callable=AsyncMock),
+        ):
+            await self.runtime.start()
+            try:
+                self.assertEqual(len(self.runtime.engines), 22)
+                self.assertNotIn("paused", self.runtime.engines)
+            finally:
+                await self.runtime.stop()
 
 
 if __name__ == "__main__":

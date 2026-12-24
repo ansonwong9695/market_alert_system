@@ -10,6 +10,8 @@ from typing import Any, Dict, Literal, Optional
 
 import aiosqlite
 
+from backend.rules import completes_on_trigger
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS markets (
@@ -79,6 +81,12 @@ class Database:
                 columns = await cursor.fetchall()
             if not any(column["name"] == "deleted_at" for column in columns):
                 await db.execute("ALTER TABLE rules ADD COLUMN deleted_at TEXT")
+            # Older versions incorrectly completed price-move rules after their first event.
+            await db.execute(
+                "UPDATE rules SET lifecycle='active', version=version+1, updated_at=? "
+                "WHERE type='price_move' AND lifecycle='completed' AND deleted_at IS NULL",
+                (utc_now(),),
+            )
             await db.commit()
 
     async def create_trigger_event(
@@ -105,19 +113,23 @@ class Database:
                     "market_id": rule["market_id"], "type": rule["type"],
                     "parameters": rule["parameters"], "delivery_mode": rule["delivery_mode"],
                 }
-                await db.execute(
-                    "INSERT INTO events VALUES (?, 'market_trigger', ?, ?, ?, ?, ?, ?, ?, ?)",
+                cursor = await db.execute(
+                    "INSERT INTO events VALUES (?, 'market_trigger', ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(dedupe_key) DO NOTHING",
                     (event_id, rule["id"], rule["market_id"], rule["name"], occurred_at,
                      now, json.dumps(snapshot), json.dumps(evidence), dedupe_key),
                 )
+                if cursor.rowcount == 0:
+                    await db.rollback()
+                    return False
                 await db.execute(
                     "INSERT INTO notification_jobs(event_id, mode, status, created_at) VALUES (?, ?, 'pending', ?)",
                     (event_id, rule["delivery_mode"], now),
                 )
-                if rule.get("parameters", {}).get("repeat", False):
-                    await db.execute("UPDATE rules SET updated_at=? WHERE id=?", (now, rule["id"]))
-                else:
-                    await db.execute("UPDATE rules SET lifecycle='completed', updated_at=? WHERE id=?", (now, rule["id"]))
+                lifecycle = "completed" if completes_on_trigger(rule["type"], rule["parameters"]) else "active"
+                await db.execute(
+                    "UPDATE rules SET lifecycle=?, updated_at=? WHERE id=?", (lifecycle, now, rule["id"]),
+                )
                 await db.commit()
                 return True
 

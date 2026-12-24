@@ -138,6 +138,34 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created.json()["monitor_status"], "data_unavailable")
         self.assertIn("monitor_reason", created.json())
 
+    async def test_price_move_reports_cooldown_without_completing_rule(self):
+        market_id = "binance:usdm:BTCUSDT"
+        runtime.market_data.health[market_id] = {"status": "live"}
+        created = await self.client.post("/v1/rules", headers=self.headers, json={
+            "name": "BTC move", "market_id": market_id, "type": "price_move",
+            "parameters": {"window_seconds": 60, "up_pct": "5", "down_pct": "5", "cooldown_seconds": 60},
+        })
+        self.assertEqual(created.status_code, 201)
+        path = f"/v1/rules/{created.json()['id']}"
+        for second in range(100, 160):
+            await runtime.on_tick(market_id, Tick(str(second), Decimal("100"), second * 1000))
+        await runtime.on_tick(market_id, Tick("rise", Decimal("110"), 160_000))
+        with patch("backend.main.time_ns", return_value=160_000_000_000):
+            result = (await self.client.get(path)).json()
+        self.assertEqual(result["lifecycle"], "active")
+        self.assertEqual(result["monitor_status"], "monitoring")
+        self.assertIn("上涨", result["monitor_reason"])
+
+        await runtime.on_tick(market_id, Tick("fall", Decimal("98"), 161_000))
+        with patch("backend.main.time_ns", return_value=161_000_000_000):
+            result = (await self.client.get(path)).json()
+        self.assertEqual(result["monitor_status"], "cooling")
+        self.assertIn("上涨、下跌", result["monitor_reason"])
+        with patch("backend.main.time_ns", return_value=221_000_000_000):
+            result = (await self.client.get(path)).json()
+        self.assertEqual(result["monitor_status"], "monitoring")
+        self.assertIsNone(result["monitor_reason"])
+
     async def test_price_level_repeat_option_is_preserved(self):
         created = await self.client.post("/v1/rules", headers=self.headers, json={
             "name": "BTC repeating up", "market_id": "binance:usdm:BTCUSDT", "type": "price_level",

@@ -10,6 +10,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import os
 import secrets
+from time import time_ns
 import uuid
 from typing import Any, Dict, Optional
 
@@ -19,7 +20,7 @@ from fastapi.responses import JSONResponse
 
 from backend.market_data import BinanceMarketData
 from backend.notifications import NotificationWorker
-from backend.rules import PriceLevelRule, PriceMoveRule, Tick, Trigger
+from backend.rules import PriceLevelRule, PriceMoveRule, Tick, Trigger, completes_on_trigger
 from backend.schemas import CreateRuleRequest, LoginRequest, NotificationTestRequest, UpdateRuleRequest
 from backend.storage import Database, utc_now
 
@@ -38,12 +39,25 @@ def _rule_dict(row: Any) -> Dict[str, Any]:
         if health is None or health["status"] in ("disconnected", "unavailable"):
             monitor_status = "data_unavailable"
             monitor_reason = health.get("reason") if health else "尚未取得该盘口的行情状态"
-        elif health["status"] == "stale":
-            monitor_status, monitor_reason = "monitoring", health.get("reason")
-        elif rule["type"] == "price_move" and not getattr(runtime.engines.get(rule["id"]), "warmed_up", False):
-            monitor_status, monitor_reason = "warming_up", None
         else:
-            monitor_status, monitor_reason = "monitoring", None
+            monitor_status, monitor_reason = "monitoring", health.get("reason") if health["status"] == "stale" else None
+            if rule["type"] == "price_move":
+                engine = runtime.engines.get(rule["id"])
+                if not isinstance(engine, PriceMoveRule) or not engine.warmed_up:
+                    monitor_status = "warming_up"
+                else:
+                    deadlines = engine.cooldown_deadlines
+                    now_ms = time_ns() // 1_000_000
+                    cooling = [
+                        label
+                        for direction, label in (("up", "上涨"), ("down", "下跌"))
+                        if deadlines.get(direction, 0) > now_ms
+                    ]
+                    if cooling:
+                        if len(cooling) == len(deadlines):
+                            monitor_status = "cooling"
+                        cooling_reason = f"{'、'.join(cooling)}方向冷却中"
+                        monitor_reason = f"{monitor_reason}。{cooling_reason}" if monitor_reason else cooling_reason
     rule["monitor_status"] = monitor_status
     rule["monitor_reason"] = monitor_reason
     return rule
@@ -155,11 +169,11 @@ class Runtime:
     async def start(self) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(self.db.path)), exist_ok=True)
         await self.db.initialize()
-        for row in await self.db.list_rules():
+        # SQLite treats a negative LIMIT as unbounded. Load every active rule at startup.
+        for row in await self.db.list_rules({"lifecycle": "active"}, limit=-1):
             rule = _rule_dict(row)
             self.rules[rule["id"]] = rule
-            if rule["lifecycle"] == "active":
-                self.engines[rule["id"]] = _runtime_rule(rule)
+            self.engines[rule["id"]] = _runtime_rule(rule)
         self.market_task = asyncio.create_task(self.market_data.run(), name="binance-market-data")
         self.notification_task = asyncio.create_task(self.notifications.run(), name="notifications")
         self.health_task = asyncio.create_task(self.refresh_health_status(), name="market-health")
@@ -201,11 +215,10 @@ class Runtime:
                 evidence = _evidence(trigger)
                 dedupe_key = f"{rule_id}:{trigger.current.trade_id}:{trigger.direction}"
                 committed = await self.db.create_trigger_event(event_id, rule, evidence, occurred_at, dedupe_key)
-                if committed and not rule["parameters"].get("repeat", False):
-                    rule["lifecycle"] = "completed"
-                    self.engines.pop(rule_id, None)
-                    self.notifications.wake.set()
-                elif committed:
+                if committed:
+                    if completes_on_trigger(rule["type"], rule["parameters"]):
+                        rule["lifecycle"] = "completed"
+                        self.engines.pop(rule_id, None)
                     self.notifications.wake.set()
 
     async def on_disconnect(self, market_id: str) -> None:
@@ -458,7 +471,7 @@ async def data_health(
 @app.get(
     "/v1/rules",
     summary="分页查询规则",
-    description="按盘口、规则类型和生命周期状态筛选规则，结果按创建时间倒序返回。",
+    description="按盘口、规则类型和生命周期状态筛选规则，结果按创建时间倒序返回。急涨急跌规则在冷却期间仍属于 active。",
     tags=["规则"],
 )
 async def list_rules(
@@ -538,7 +551,7 @@ async def create_rule(
 @app.get(
     "/v1/rules/{rule_id}",
     summary="查询规则详情",
-    description="返回单条规则的配置、生命周期状态和当前行情监控状态。",
+    description="返回规则配置、生命周期和监控状态。急涨急跌的所有已配置方向都在冷却时，monitor_status 为 cooling。",
     tags=["规则"],
 )
 async def get_rule(
