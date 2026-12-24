@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from backend.main import Runtime, _runtime_rule
+from backend.settings import Settings
 from backend.storage import utc_now
 from backend.rules import Tick
 from decimal import Decimal
@@ -14,8 +15,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         handle, self.path = tempfile.mkstemp(suffix=".db")
         os.close(handle)
-        self.runtime = Runtime()
-        self.runtime.db.path = self.path
+        with patch.dict(os.environ, {}, clear=True):
+            self.runtime = Runtime(Settings(_env_file=None, database_path=self.path))
         await self.runtime.db.initialize()
         async with self.runtime.db.connection() as db:
             await db.execute(

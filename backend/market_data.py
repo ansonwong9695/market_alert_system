@@ -8,11 +8,11 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable, Dict
 from urllib.parse import quote
 
-import httpx
 import orjson
 from websockets.asyncio.client import connect
 
 from backend.rules import Tick
+from backend.settings import Settings
 
 
 COINS = {"BTC": "BTCUSDT", "ETH": "ETHUSDT", "DOGE": "DOGEUSDT", "SOL": "SOLUSDT", "BNB": "BNBUSDT"}
@@ -25,9 +25,11 @@ class BinanceMarketData:
         self,
         on_tick: Callable[[str, Tick], Awaitable[None]],
         on_disconnect: Callable[[str], Awaitable[None]],
+        settings: Settings,
     ) -> None:
         self.on_tick = on_tick
         self.on_disconnect = on_disconnect
+        self.settings = settings
         self.markets: Dict[str, Dict[str, Any]] = {}
         self.health: Dict[str, Dict[str, Any]] = {}
         self._stopping = asyncio.Event()
@@ -46,7 +48,7 @@ class BinanceMarketData:
             }
 
     async def refresh_markets(self) -> None:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with self.settings.http_client(BASE_URL, timeout=8) as client:
             response = await client.get(f"{BASE_URL}/fapi/v1/exchangeInfo")
             response.raise_for_status()
         listed = {row["symbol"]: row for row in response.json().get("symbols", [])}
@@ -97,7 +99,10 @@ class BinanceMarketData:
                     continue
                 streams = "/".join(f"{symbol}@aggTrade" for symbol in symbols)
                 phase = "WebSocket"
-                async with connect(f"{WS_URL}?streams={quote(streams, safe='@/')}", ping_interval=20, ping_timeout=20) as ws:
+                async with connect(
+                    f"{WS_URL}?streams={quote(streams, safe='@/')}",
+                    ping_interval=20, ping_timeout=20, proxy=self.settings.websocket_proxy(WS_URL),
+                ) as ws:
                     connected_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     for market in self.markets.values():
                         if market["availability"] == "supported":

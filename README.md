@@ -14,23 +14,22 @@ npm run dev
 
 ## 本地启动
 
-需要 Python 3.10 或更高版本。若使用 zsh 中配置的 `tarena` 环境，在仓库根目录执行：
+需要 Python 3.10 或更高版本。使用 zsh 中配置的 `tarena` 环境时，在仓库根目录安装或更新后端依赖。
 
 ```zsh
 tarena
-cp .env.example .env
+python -m pip install -e .
 ```
 
-编辑 `.env`，至少把 `APP_PASSWORD` 改成自己的本地密码。然后在同一个终端载入配置并启动：
+首次配置时，复制 `.env.example` 为 `.env` 并设置自己的 `APP_PASSWORD`。保留已有的 `.env`，然后启动后端。
 
 ```zsh
-set -a
-source .env
-set +a
-python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-若当前 shell 没安装项目依赖，先执行 `python -m pip install -e .`。模板将 Binance REST 请求设为走 HTTPS 代理 `127.0.0.1:7892`，WebSocket 走混合代理 `127.0.0.1:7890`。websockets 会读取系统代理和 `wss_proxy` 环境变量。若你只启用 SOCKS 端口，可将 `.env` 中的 `wss_proxy` 改为 `socks5h://127.0.0.1:7891`，并执行 `python -m pip install -e '.[proxy]'`。
+后端通过 Pydantic Settings `BaseSettings` 在启动时自动读取项目根目录的 `.env`。进程环境中已有的同名变量优先，编辑 `.env` 后重启后端即可生效。启动命令可以直接用于宝塔 Nginx 的本机上游，`PUBLIC_BASE_URL` 填浏览器实际访问的地址（含协议和对外端口）。从项目根目录启动可使默认的数据库相对路径指向项目下的 `data/alerts.db`。
+
+模板中的 `HTTPS_PROXY` 用于 Binance REST 和 Bark 的 HTTPS 请求，`wss_proxy` 用于 Binance WebSocket，两者均支持 `NO_PROXY`。模板端口对应本地代理，部署时按服务器的网络环境配置。若使用 SOCKS 代理，可将 `wss_proxy` 改为 `socks5h://127.0.0.1:7891`，并执行 `python -m pip install -e '.[proxy]'`。
 
 浏览器打开 `http://127.0.0.1:8000/docs` 查看 API，探活地址为 `http://127.0.0.1:8000/healthz`。使用 `.env` 中的账号密码登录。不要用 `localhost` 替代 `127.0.0.1`，因为同源和 CSRF 校验按配置的 `PUBLIC_BASE_URL` 执行。
 
@@ -58,7 +57,7 @@ MAIL_TO='收件邮箱地址'
 
 邮件使用 `aiosmtplib==3.0.2` 异步发送，单次网络操作超时为 4 秒，整次投递最多等待 15 秒。SMTP 直接连接配置的邮件服务器。`HTTPS_PROXY` 和 `wss_proxy` 分别用于 HTTP 与 WebSocket 连接。
 
-配置修改后，在终端停止服务，重新执行 `set -a`、`source .env`、`set +a` 并启动。直接测试邮件时，登录后向 `/v1/notifications/test` 发送 `{"mode":"email"}`，携带会话 Cookie、Origin 和 `X-CSRF-Token`。返回的 `event_id` 可用于查询 `/v1/events/{id}` 的投递状态。SMTP 配置缺失或端口、布尔值无效时，邮件测试返回 `422`。
+修改 `.env` 后重启服务。直接测试邮件时，登录后向 `/v1/notifications/test` 发送 `{"mode":"email"}`，携带会话 Cookie、Origin 和 `X-CSRF-Token`。返回的 `event_id` 可用于查询 `/v1/events/{id}` 的投递状态。SMTP 配置缺失或端口、布尔值无效时，邮件测试返回 `422`。
 
 Bark 初次发送及三次重试耗尽后会通过 SMTP 兜底。`channel_accepted` 表示 SMTP 服务器接收了邮件，实际收件需检查邮箱。真实授权码和实际收件验收仍需在本地完成。
 

@@ -1,40 +1,41 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
 
 import httpx
 
-from backend.main import app, runtime
+from backend.main import Runtime, app
 from backend.rules import Tick
-from backend.storage import Database, utc_now
+from backend.settings import Settings
+from backend.storage import utc_now
 
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         handle, self.path = tempfile.mkstemp(suffix=".db")
         os.close(handle)
-        self.original_database = runtime.db
-        self.original_markets = runtime.market_data.markets
-        self.original_health = runtime.market_data.health
-        self.original_rules = runtime.rules
-        self.original_engines = runtime.engines
-        runtime.db = Database(self.path)
-        runtime.market_data.markets = {
+        with patch.dict(os.environ, {}, clear=True):
+            self.runtime = Runtime(Settings(_env_file=None, database_path=self.path))
+        runtime_override = patch("backend.main.runtime", self.runtime)
+        runtime_override.start()
+        self.addCleanup(runtime_override.stop)
+        self.runtime.market_data.markets = {
             "binance:usdm:BTCUSDT": {
                 "id": "binance:usdm:BTCUSDT", "coin": "BTC", "symbol": "BTCUSDT",
                 "exchange": "binance", "contract_type": "usdt_perpetual", "price_type": "last_trade",
                 "availability": "supported", "tick_size": "0.1", "reason": None,
             }
         }
-        runtime.market_data.health = {}
-        runtime.rules = {}
-        runtime.engines = {}
-        await runtime.db.initialize()
+        self.runtime.market_data.health = {}
+        self.runtime.rules = {}
+        self.runtime.engines = {}
+        await self.runtime.db.initialize()
         expires_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
-        await runtime.db.save_session("test-session", "admin", "csrf-test", expires_at)
+        await self.runtime.db.save_session("test-session", "admin", "csrf-test", expires_at)
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver",
             cookies={"market_session": "test-session"},
@@ -45,12 +46,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.aclose()
-        await runtime.notifications.close()
-        runtime.db = self.original_database
-        runtime.market_data.markets = self.original_markets
-        runtime.market_data.health = self.original_health
-        runtime.rules = self.original_rules
-        runtime.engines = self.original_engines
+        await self.runtime.notifications.close()
         for suffix in ("", "-shm", "-wal"):
             try:
                 os.remove(self.path + suffix)
@@ -63,7 +59,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json(), {"items": [], "page": 1, "limit": 20, "total": 0})
 
     async def test_latest_price_returns_last_trade_and_health_state(self):
-        runtime.market_data.health["binance:usdm:BTCUSDT"] = {
+        self.runtime.market_data.health["binance:usdm:BTCUSDT"] = {
             "market_id": "binance:usdm:BTCUSDT", "status": "live", "ws_connected": True,
             "last_trade": {"trade_id": "123", "price": "100.10", "traded_at": "2026-12-23T01:02:03Z"},
             "last_received_at": "2026-12-23T01:02:03.100Z", "last_gap_at": None, "reason": None,
@@ -77,7 +73,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         })
 
     async def test_latest_price_returns_null_price_before_first_trade(self):
-        runtime.market_data.health["binance:usdm:BTCUSDT"] = {
+        self.runtime.market_data.health["binance:usdm:BTCUSDT"] = {
             "market_id": "binance:usdm:BTCUSDT", "status": "disconnected", "ws_connected": False,
             "last_trade": None, "last_received_at": None, "last_gap_at": None, "reason": "等待行情",
         }
@@ -140,7 +136,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_price_move_reports_cooldown_without_completing_rule(self):
         market_id = "binance:usdm:BTCUSDT"
-        runtime.market_data.health[market_id] = {"status": "live"}
+        self.runtime.market_data.health[market_id] = {"status": "live"}
         created = await self.client.post("/v1/rules", headers=self.headers, json={
             "name": "BTC move", "market_id": market_id, "type": "price_move",
             "parameters": {"window_seconds": 60, "up_pct": "5", "down_pct": "5", "cooldown_seconds": 60},
@@ -148,15 +144,15 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created.status_code, 201)
         path = f"/v1/rules/{created.json()['id']}"
         for second in range(100, 160):
-            await runtime.on_tick(market_id, Tick(str(second), Decimal("100"), second * 1000))
-        await runtime.on_tick(market_id, Tick("rise", Decimal("110"), 160_000))
+            await self.runtime.on_tick(market_id, Tick(str(second), Decimal("100"), second * 1000))
+        await self.runtime.on_tick(market_id, Tick("rise", Decimal("110"), 160_000))
         with patch("backend.main.time_ns", return_value=160_000_000_000):
             result = (await self.client.get(path)).json()
         self.assertEqual(result["lifecycle"], "active")
         self.assertEqual(result["monitor_status"], "monitoring")
         self.assertIn("上涨", result["monitor_reason"])
 
-        await runtime.on_tick(market_id, Tick("fall", Decimal("98"), 161_000))
+        await self.runtime.on_tick(market_id, Tick("fall", Decimal("98"), 161_000))
         with patch("backend.main.time_ns", return_value=161_000_000_000):
             result = (await self.client.get(path)).json()
         self.assertEqual(result["monitor_status"], "cooling")
@@ -183,11 +179,15 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(created.json()["parameters"]["direction"], "any")
 
     async def test_local_login_sets_non_secure_cookie_and_requires_origin(self):
-        old_environment = os.environ.get("APP_ENV")
-        old_password = os.environ.get("APP_PASSWORD")
-        os.environ["APP_ENV"] = "development"
-        os.environ["APP_PASSWORD"] = "local-test-password"
-        try:
+        with tempfile.TemporaryDirectory() as directory:
+            dotenv = Path(directory) / ".env"
+            dotenv.write_text(
+                "APP_ENV=development\nAPP_PASSWORD=local-test-password\nPUBLIC_BASE_URL=http://testserver\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = Settings(_env_file=dotenv)
+        with patch.object(self.runtime, "settings", settings):
             response = await self.client.post(
                 "/v1/session", headers={"origin": "http://testserver", "content-type": "application/json"},
                 json={"username": "admin", "password": "local-test-password"},
@@ -196,19 +196,10 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("httponly", response.headers["set-cookie"].lower())
             self.assertNotIn("secure", response.headers["set-cookie"].lower())
             rejected = await self.client.post(
-                "/v1/session", headers={"content-type": "application/json"},
+                "/v1/session", headers={"origin": "http://other.test", "content-type": "application/json"},
                 json={"username": "admin", "password": "local-test-password"},
             )
             self.assertEqual(rejected.status_code, 403)
-        finally:
-            if old_environment is None:
-                os.environ.pop("APP_ENV", None)
-            else:
-                os.environ["APP_ENV"] = old_environment
-            if old_password is None:
-                os.environ.pop("APP_PASSWORD", None)
-            else:
-                os.environ["APP_PASSWORD"] = old_password
 
     async def test_healthz_checks_sqlite_read_and_write_access(self):
         response = await self.client.get("/healthz")
@@ -221,30 +212,30 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             "SMTP_USER": "sender@example.com", "SMTP_PASS": "test-authorization-code",
             "MAIL_FROM": "sender@example.com", "MAIL_TO": "recipient@example.com",
         }
-        with patch.dict(os.environ, settings, clear=True), patch.dict(runtime.notification_tests, {}, clear=True):
+        with patch.dict(os.environ, settings, clear=True):
+            mail_settings = Settings(_env_file=None)
+        with patch.object(self.runtime.notifications, "settings", mail_settings):
             response = await self.client.post(
                 "/v1/notifications/test", headers=self.headers, json={"mode": "email"}
             )
         self.assertEqual(response.status_code, 202)
-        stored = await runtime.db.get_event(response.json()["event_id"])
+        stored = await self.runtime.db.get_event(response.json()["event_id"])
         self.assertEqual(stored["mode"], "email")
         self.assertEqual(stored["status"], "pending")
 
     async def test_email_test_rejects_incomplete_smtp_configuration(self):
-        with patch.dict(os.environ, {}, clear=True):
-            response = await self.client.post(
-                "/v1/notifications/test", headers=self.headers, json={"mode": "email"}
-            )
+        response = await self.client.post(
+            "/v1/notifications/test", headers=self.headers, json={"mode": "email"}
+        )
         self.assertEqual(response.status_code, 422)
-        self.assertEqual(await runtime.db.event_count(), 0)
+        self.assertEqual(await self.runtime.db.event_count(), 0)
 
     async def test_bark_test_rejects_missing_device_key(self):
-        with patch.dict(os.environ, {"BARK_SERVER_URL": "https://api.day.app", "BARK_DEVICE_KEY": ""}, clear=True):
-            response = await self.client.post(
-                "/v1/notifications/test", headers=self.headers, json={"mode": "normal"}
-            )
+        response = await self.client.post(
+            "/v1/notifications/test", headers=self.headers, json={"mode": "normal"}
+        )
         self.assertEqual(response.status_code, 422)
-        self.assertEqual(await runtime.db.event_count(), 0)
+        self.assertEqual(await self.runtime.db.event_count(), 0)
 
     async def test_create_rule_rejects_price_off_tick_size(self):
         response = await self.client.post("/v1/rules", headers=self.headers, json={
@@ -273,13 +264,13 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         stale = await self.client.delete(path, headers=self.headers, params={"version": rule["version"] + 1})
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(stale.json()["error"]["code"], "version_conflict")
-        self.assertIn(rule["id"], runtime.engines)
+        self.assertIn(rule["id"], self.runtime.engines)
 
         deleted = await self.client.delete(path, headers=self.headers, params={"version": rule["version"]})
         self.assertEqual(deleted.status_code, 204)
         self.assertEqual(deleted.content, b"")
-        self.assertNotIn(rule["id"], runtime.rules)
-        self.assertNotIn(rule["id"], runtime.engines)
+        self.assertNotIn(rule["id"], self.runtime.rules)
+        self.assertNotIn(rule["id"], self.runtime.engines)
         self.assertEqual((await self.client.get(path)).status_code, 404)
         self.assertEqual(
             (await self.client.patch(path, headers=self.headers, json={"version": 2, "enabled": True})).status_code,
@@ -291,9 +282,9 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         )
         listing = await self.client.get("/v1/rules", params={"lifecycle": "active", "limit": 1})
         self.assertEqual(listing.json(), {"items": [], "page": 1, "limit": 1, "total": 0})
-        await runtime.on_tick(rule["market_id"], Tick("1", Decimal("99"), 1_000))
-        await runtime.on_tick(rule["market_id"], Tick("2", Decimal("100"), 2_000))
-        self.assertEqual(await runtime.db.event_count(), 0)
+        await self.runtime.on_tick(rule["market_id"], Tick("1", Decimal("99"), 1_000))
+        await self.runtime.on_tick(rule["market_id"], Tick("2", Decimal("100"), 2_000))
+        self.assertEqual(await self.runtime.db.event_count(), 0)
 
     async def test_create_paused_rule_and_resume_with_version(self):
         response = await self.client.post("/v1/rules", headers=self.headers, json={
@@ -321,7 +312,7 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             json={"version": 1, "parameters": {"direction": "sideways"}},
         )
         self.assertEqual(response.status_code, 422)
-        stored = await runtime.db.get_rule(rule["id"])
+        stored = await self.runtime.db.get_rule(rule["id"])
         self.assertEqual(stored["version"], 1)
 
     async def test_name_only_patch_preserves_runtime_baseline(self):
@@ -330,13 +321,13 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             "parameters": {"direction": "up", "target_price": "100"},
         })
         rule = created.json()
-        engine = runtime.engines[rule["id"]]
+        engine = self.runtime.engines[rule["id"]]
         response = await self.client.patch(
             f"/v1/rules/{rule['id']}", headers=self.headers,
             json={"version": 1, "name": "Renamed BTC rule"},
         )
         self.assertEqual(response.status_code, 200)
-        self.assertIs(runtime.engines[rule["id"]], engine)
+        self.assertIs(self.runtime.engines[rule["id"]], engine)
 
 
 if __name__ == "__main__":

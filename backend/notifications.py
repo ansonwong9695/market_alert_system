@@ -6,12 +6,12 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-import os
 from typing import Any, Dict, Optional
 
 import aiosmtplib
 import httpx
 
+from backend.settings import Settings
 from backend.storage import Database, utc_now
 
 
@@ -30,17 +30,17 @@ class SMTPConfig:
     recipient: str
 
     @classmethod
-    def from_environment(cls) -> Optional[SMTPConfig]:
-        hostname = os.getenv("SMTP_HOST", "").strip()
-        username = os.getenv("SMTP_USER", "").strip()
-        password = os.getenv("SMTP_PASS", "")
-        sender = os.getenv("MAIL_FROM", "").strip()
-        recipient = os.getenv("MAIL_TO", "").strip()
-        secure = os.getenv("SMTP_SECURE", "false").strip().lower()
+    def from_settings(cls, settings: Settings) -> Optional[SMTPConfig]:
+        hostname = settings.smtp_host.strip()
+        username = settings.smtp_user.strip()
+        password = settings.smtp_pass.get_secret_value()
+        sender = settings.mail_from.strip()
+        recipient = settings.mail_to.strip()
+        secure = settings.smtp_secure.strip().lower()
         if not all((hostname, username, password, sender, recipient)) or secure not in ("true", "false"):
             return None
         try:
-            port = int(os.getenv("SMTP_PORT", "465" if secure == "true" else "587"))
+            port = int(settings.smtp_port) if settings.smtp_port is not None else (465 if secure == "true" else 587)
         except ValueError:
             return None
         if not 1 <= port <= 65535:
@@ -49,10 +49,11 @@ class SMTPConfig:
 
 
 class NotificationWorker:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, settings: Settings) -> None:
         self.database = database
+        self.settings = settings
         self.wake = asyncio.Event()
-        self.client = httpx.AsyncClient(timeout=4)
+        self.client = settings.http_client(settings.bark_server_url, timeout=4)
 
     async def run(self) -> None:
         while True:
@@ -72,7 +73,7 @@ class NotificationWorker:
         if datetime.now(timezone.utc) - _parse_time(job["occurred_at"]) > timedelta(minutes=15):
             await self.database.update_job(event_id, status="expired", error_code="expired")
             return
-        link = f"{os.getenv('PUBLIC_BASE_URL', '').rstrip('/')}/events/{event_id}"
+        link = f"{self.settings.public_base_url.rstrip('/')}/events/{event_id}"
         body = f"{job['title']}\n触发时间：{job['occurred_at']}\n{link}"
         if job["mode"] == "email":
             accepted = await self._send_email(job["title"], body)
@@ -103,8 +104,8 @@ class NotificationWorker:
         )
 
     async def _send_bark(self, title: str, body: str, url: str, mode: str) -> bool:
-        base_url = os.getenv("BARK_SERVER_URL", "https://api.day.app").rstrip("/")
-        key = os.getenv("BARK_DEVICE_KEY")
+        base_url = self.settings.bark_server_url.rstrip("/")
+        key = self.settings.bark_device_key.get_secret_value()
         if not key:
             return False
         payload: Dict[str, Any] = {"device_key": key, "title": title, "body": body, "url": url}
@@ -119,14 +120,13 @@ class NotificationWorker:
         except (httpx.HTTPError, ValueError):
             return False
 
-    @staticmethod
-    def bark_configured() -> bool:
-        return bool(os.getenv("BARK_SERVER_URL", "https://api.day.app").strip().rstrip("/")) and bool(
-            os.getenv("BARK_DEVICE_KEY", "").strip()
+    def bark_configured(self) -> bool:
+        return bool(self.settings.bark_server_url.strip().rstrip("/")) and bool(
+            self.settings.bark_device_key.get_secret_value().strip()
         )
 
     async def _send_email(self, subject: str, body: str) -> bool:
-        config = SMTPConfig.from_environment()
+        config = SMTPConfig.from_settings(self.settings)
         if config is None:
             return False
         try:
@@ -154,9 +154,8 @@ class NotificationWorker:
         except (aiosmtplib.SMTPException, OSError, ValueError, asyncio.TimeoutError):
             return False
 
-    @staticmethod
-    def email_configured() -> bool:
-        return SMTPConfig.from_environment() is not None
+    def email_configured(self) -> bool:
+        return SMTPConfig.from_settings(self.settings) is not None
 
     async def close(self) -> None:
         await self.client.aclose()

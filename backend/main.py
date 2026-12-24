@@ -22,6 +22,7 @@ from backend.market_data import BinanceMarketData
 from backend.notifications import NotificationWorker
 from backend.rules import PriceLevelRule, PriceMoveRule, Tick, Trigger, completes_on_trigger
 from backend.schemas import CreateRuleRequest, LoginRequest, NotificationTestRequest, UpdateRuleRequest
+from backend.settings import Settings
 from backend.storage import Database, utc_now
 
 
@@ -154,10 +155,11 @@ def _runtime_rule(rule: Dict[str, Any], notify_if_inside_on_enable: bool = False
 
 
 class Runtime:
-    def __init__(self) -> None:
-        self.db = Database(os.getenv("DATABASE_PATH", "./data/alerts.db"))
-        self.market_data = BinanceMarketData(self.on_tick, self.on_disconnect)
-        self.notifications = NotificationWorker(self.db)
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.db = Database(settings.database_path)
+        self.market_data = BinanceMarketData(self.on_tick, self.on_disconnect, settings)
+        self.notifications = NotificationWorker(self.db, settings)
         self.rules: Dict[str, Dict[str, Any]] = {}
         self.engines: Dict[str, Any] = {}
         self.market_task: Optional[asyncio.Task] = None
@@ -244,7 +246,7 @@ def _evidence(trigger: Trigger) -> Dict[str, Any]:
     return {"kind": "price_level", "direction": trigger.direction, "current": current, "previous": previous}
 
 
-runtime = Runtime()
+runtime = Runtime(Settings())
 
 
 @asynccontextmanager
@@ -293,7 +295,7 @@ async def _authorized(request: Request, write: bool = False) -> Any:
     if session is None:
         return _error(401, "unauthenticated", "会话失效或未登录")
     if write:
-        base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/") or str(request.base_url).rstrip("/")
+        base = runtime.settings.public_base_url.rstrip("/") or str(request.base_url).rstrip("/")
         if request.headers.get("origin") != base:
             return _error(403, "invalid_origin", "请求来源不匹配")
         if request.headers.get("x-csrf-token") != session["csrf_token"]:
@@ -333,7 +335,7 @@ async def healthz() -> Any:
 async def login(request: Request, response: Response, payload: LoginRequest = Body(...)) -> Any:
     if request.headers.get("content-type", "").split(";")[0] != "application/json":
         return _error(415, "unsupported_media_type", "请求体必须为 JSON")
-    base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/") or str(request.base_url).rstrip("/")
+    base = runtime.settings.public_base_url.rstrip("/") or str(request.base_url).rstrip("/")
     if request.headers.get("origin") != base:
         return _error(403, "invalid_origin", "请求来源不匹配")
     rate_key = request.client.host if request.client else "unknown"
@@ -346,12 +348,12 @@ async def login(request: Request, response: Response, payload: LoginRequest = Bo
         result.headers["Retry-After"] = "60"
         return result
     data = payload.model_dump()
-    configured_password = os.getenv("APP_PASSWORD")
+    configured_password = runtime.settings.app_password.get_secret_value()
     if (
         not configured_password
         or not isinstance(data.get("username"), str)
         or not isinstance(data.get("password"), str)
-        or data["username"] != os.getenv("APP_USERNAME", "admin")
+        or data["username"] != runtime.settings.app_username
         or data["password"] != configured_password
     ):
         attempts.append(now_seconds)
@@ -360,7 +362,7 @@ async def login(request: Request, response: Response, payload: LoginRequest = Bo
     token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(24)
     expires = datetime.now(timezone.utc) + timedelta(days=7)
     await runtime.db.save_session(token, data["username"], csrf, expires.isoformat().replace("+00:00", "Z"))
-    secure_cookie = os.getenv("APP_ENV", "production").lower() != "development"
+    secure_cookie = runtime.settings.app_env.lower() != "development"
     response.set_cookie("market_session", token, httponly=True, secure=secure_cookie, samesite="lax", max_age=7 * 86400)
     return {"username": data["username"], "csrf_token": csrf, "expires_at": expires.isoformat().replace("+00:00", "Z")}
 
@@ -389,7 +391,7 @@ async def logout(request: Request, response: Response) -> Any:
     if isinstance(row, JSONResponse):
         return row
     await runtime.db.delete_session(request.cookies["market_session"])
-    secure_cookie = os.getenv("APP_ENV", "production").lower() != "development"
+    secure_cookie = runtime.settings.app_env.lower() != "development"
     response.delete_cookie("market_session", httponly=True, secure=secure_cookie, samesite="lax")
     response.status_code = 204
     return response
@@ -529,7 +531,7 @@ async def create_rule(
     except (KeyError, ValueError, TypeError, InvalidOperation):
         return _error(422, "invalid_parameters", "规则参数无效或不符合盘口 tick_size")
     mode = data.get("delivery_mode", "normal")
-    if mode not in ("normal", "ring") or mode == "ring" and os.getenv("BARK_RING_ENABLED", "false").lower() != "true":
+    if mode not in ("normal", "ring") or mode == "ring" and not runtime.settings.bark_ring_enabled:
         return _error(422, "invalid_parameters", "所选通知方式未配置")
     now, rule_id = utc_now(), f"rule_{uuid.uuid4().hex}"
     enabled = data.get("enabled", True)
@@ -605,7 +607,7 @@ async def patch_rule(
         updated["name"] = name
     if "delivery_mode" in changes:
         mode = changes["delivery_mode"]
-        if mode not in ("normal", "ring") or mode == "ring" and os.getenv("BARK_RING_ENABLED", "false").lower() != "true":
+        if mode not in ("normal", "ring") or mode == "ring" and not runtime.settings.bark_ring_enabled:
             return _error(422, "invalid_parameters", "所选通知方式未配置")
         updated["delivery_mode"] = mode
     if "parameters" in changes:
@@ -710,7 +712,7 @@ async def test_notification(
         return _error(422, "invalid_parameters", "通知测试模式无效")
     if mode in ("normal", "ring") and not runtime.notifications.bark_configured():
         return _error(422, "invalid_parameters", "Bark 通知未配置")
-    if mode == "ring" and os.getenv("BARK_RING_ENABLED", "false").lower() != "true":
+    if mode == "ring" and not runtime.settings.bark_ring_enabled:
         return _error(422, "invalid_parameters", "响铃通知未配置")
     if mode == "email" and not runtime.notifications.email_configured():
         return _error(422, "invalid_parameters", "邮件通知未配置")

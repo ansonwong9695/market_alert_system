@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 import aiosmtplib
 
 from backend.notifications import NotificationWorker
+from backend.settings import Settings
 from backend.storage import Database
 
 
@@ -28,18 +29,19 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         os.close(handle)
         self.database = Database(self.path)
         await self.database.initialize()
-        self.worker = NotificationWorker(self.database)
-        self.environment = patch.dict(os.environ, SMTP_ENV, clear=True)
-        self.environment.start()
+        self.worker = NotificationWorker(self.database, self.smtp_settings())
 
     async def asyncTearDown(self):
-        self.environment.stop()
         await self.worker.close()
         for suffix in ("", "-shm", "-wal"):
             try:
                 os.remove(self.path + suffix)
             except FileNotFoundError:
                 pass
+
+    def smtp_settings(self, **overrides):
+        with patch.dict(os.environ, SMTP_ENV | overrides, clear=True):
+            return Settings(_env_file=None)
 
     async def make_job(self, mode="email"):
         await self.database.save_test_event("smtp-test", mode, "行情提醒测试")
@@ -66,7 +68,8 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(arguments["timeout"], 5)
 
     async def test_smtp_465_uses_implicit_tls(self):
-        with patch.dict(os.environ, SMTP_PORT="465", SMTP_SECURE="true"):
+        settings = self.smtp_settings(SMTP_PORT="465", SMTP_SECURE="true")
+        with patch.object(self.worker, "settings", settings):
             with patch("aiosmtplib.send", new_callable=AsyncMock, return_value=({}, "queued")) as send:
                 self.assertTrue(await self.worker._send_email("test", "body"))
         self.assertTrue(send.call_args.kwargs["use_tls"])
@@ -74,7 +77,8 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_smtp_settings_skip_network(self):
         for variable in ("SMTP_HOST", "SMTP_USER", "SMTP_PASS", "MAIL_FROM", "MAIL_TO"):
-            with self.subTest(variable=variable), patch.dict(os.environ, {variable: ""}):
+            settings = self.smtp_settings(**{variable: ""})
+            with self.subTest(variable=variable), patch.object(self.worker, "settings", settings):
                 with patch("aiosmtplib.send", new_callable=AsyncMock) as send:
                     self.assertFalse(self.worker.email_configured())
                     self.assertFalse(await self.worker._send_email("test", "body"))
@@ -85,7 +89,7 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
             {"SMTP_PORT": "invalid"}, {"SMTP_PORT": "0"}, {"SMTP_PORT": "65536"},
             {"SMTP_SECURE": "invalid"},
         ):
-            with self.subTest(settings=settings), patch.dict(os.environ, settings):
+            with self.subTest(settings=settings), patch.object(self.worker, "settings", self.smtp_settings(**settings)):
                 with patch("aiosmtplib.send", new_callable=AsyncMock) as send:
                     self.assertFalse(self.worker.email_configured())
                     self.assertFalse(await self.worker._send_email("test", "body"))
