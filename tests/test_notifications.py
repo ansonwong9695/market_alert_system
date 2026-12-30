@@ -131,17 +131,59 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bark_exhaustion_falls_back_to_smtp(self):
         job = await self.make_job("normal")
+        now = datetime.now(timezone.utc)
+        self.worker.clock = lambda: now
         with patch.object(self.worker, "_send_bark", new_callable=AsyncMock, return_value=False) as bark:
-            with patch("backend.notifications.asyncio.sleep", new_callable=AsyncMock) as sleep:
-                with patch("aiosmtplib.send", new_callable=AsyncMock, return_value=({}, "queued")) as send:
+            with patch("aiosmtplib.send", new_callable=AsyncMock, return_value=({}, "queued")) as send:
+                for delay in (1, 2, 3):
                     await self.worker.deliver(job)
+                    now += timedelta(seconds=delay)
+                    job = dict((await self.database.pending_jobs())[0])
+                    self.assertEqual(datetime.fromisoformat(job["next_attempt_at"].replace("Z", "+00:00")),
+                                     now.replace(microsecond=(now.microsecond // 1000) * 1000))
+                await self.worker.deliver(job)
+                await self.worker.deliver(dict((await self.database.pending_jobs())[0]))
         self.assertEqual(bark.await_count, 4)
-        self.assertEqual([call.args[0] for call in sleep.await_args_list], [1, 2, 3])
         send.assert_awaited_once()
         stored = await self.database.get_event(job["id"])
         self.assertEqual(stored["status"], "channel_accepted")
         self.assertEqual(stored["final_channel"], "email")
         self.assertTrue(stored["fallback_triggered"])
+
+    async def test_retry_survives_restart_and_does_not_block_a_due_job(self):
+        job = await self.make_job("normal")
+        now = datetime.fromisoformat(job["occurred_at"].replace("Z", "+00:00"))
+        self.worker.clock = lambda: now
+        with patch.object(self.worker, "_send_bark", new_callable=AsyncMock, return_value=False) as bark:
+            await self.worker.deliver(job)
+        self.assertEqual(bark.await_count, 1)
+        await self.database.save_test_event("second", "email", "仍可立即执行")
+        due = await self.database.pending_jobs(self.worker.clock_text())
+        self.assertEqual([row["id"] for row in due], ["second"])
+        other = NotificationWorker(Database(self.path), self.smtp_settings(), clock=lambda: now + timedelta(seconds=1))
+        self.addAsyncCleanup(other.close)
+        first = (await other.database.pending_jobs(other.clock_text()))[0]
+        self.assertEqual(first["attempt_count"], 1)
+        with patch.object(other, "_send_bark", new_callable=AsyncMock, return_value=True) as delivered:
+            await other.deliver(dict(first))
+        delivered.assert_awaited_once()
+        self.assertEqual((await other.database.get_event(job["id"]))["attempt_count"], 2)
+
+    async def test_fallback_expiration_and_event_anchor(self):
+        job = await self.make_job("normal")
+        now = datetime.fromisoformat(job["occurred_at"].replace("Z", "+00:00")) + timedelta(minutes=14)
+        self.worker.clock = lambda: now
+        await self.database.update_job(job["id"], attempt_count=3)
+        job = dict((await self.database.pending_jobs())[0])
+        self.worker.settings = self.smtp_settings(PUBLIC_BASE_URL="http://example.test")
+        with patch.object(self.worker, "_send_bark", new_callable=AsyncMock, return_value=False) as bark:
+            await self.worker.deliver(job)
+        self.assertEqual(bark.await_args.args[2], "http://example.test/#event=smtp-test")
+        now += timedelta(minutes=2)
+        with patch.object(self.worker, "_send_email", new_callable=AsyncMock) as email:
+            await self.worker.deliver(dict((await self.database.pending_jobs())[0]))
+        email.assert_not_awaited()
+        self.assertEqual((await self.database.get_event(job["id"]))["status"], "expired")
 
     async def test_failed_smtp_marks_email_task_failed(self):
         job = await self.make_job()

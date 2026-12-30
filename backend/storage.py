@@ -10,6 +10,7 @@ from typing import Any, Dict, Literal, Optional
 
 import aiosqlite
 
+from backend.cvd.store import SCHEMA as CVD_SCHEMA, set_effective_line
 from backend.rules import completes_on_trigger
 
 
@@ -75,7 +76,7 @@ class Database:
     async def initialize(self) -> None:
         async with self.connection() as db:
             await db.execute("PRAGMA journal_mode=WAL")
-            await db.executescript(SCHEMA)
+            await db.executescript(SCHEMA + CVD_SCHEMA)
             await db.execute("BEGIN IMMEDIATE")
             async with db.execute("PRAGMA table_info(rules)") as cursor:
                 columns = await cursor.fetchall()
@@ -108,24 +109,9 @@ class Database:
                 if current is None or current["lifecycle"] != "active" or current["version"] != rule["version"]:
                     await db.rollback()
                     return False
-                snapshot = {
-                    "id": rule["id"], "version": rule["version"], "name": rule["name"],
-                    "market_id": rule["market_id"], "type": rule["type"],
-                    "parameters": rule["parameters"], "delivery_mode": rule["delivery_mode"],
-                }
-                cursor = await db.execute(
-                    "INSERT INTO events VALUES (?, 'market_trigger', ?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(dedupe_key) DO NOTHING",
-                    (event_id, rule["id"], rule["market_id"], rule["name"], occurred_at,
-                     now, json.dumps(snapshot), json.dumps(evidence), dedupe_key),
-                )
-                if cursor.rowcount == 0:
+                if not await self.insert_trigger(db, event_id, rule, evidence, occurred_at, dedupe_key, now):
                     await db.rollback()
                     return False
-                await db.execute(
-                    "INSERT INTO notification_jobs(event_id, mode, status, created_at) VALUES (?, ?, 'pending', ?)",
-                    (event_id, rule["delivery_mode"], now),
-                )
                 lifecycle = "completed" if completes_on_trigger(rule["type"], rule["parameters"]) else "active"
                 await db.execute(
                     "UPDATE rules SET lifecycle=?, updated_at=? WHERE id=?", (lifecycle, now, rule["id"]),
@@ -133,14 +119,42 @@ class Database:
                 await db.commit()
                 return True
 
-    async def pending_jobs(self) -> list[aiosqlite.Row]:
+    async def insert_trigger(self, db, event_id, rule, evidence, occurred_at, dedupe_key, now, *, title=None):
+        snapshot = {key: rule[key] for key in (
+            "id", "version", "name", "market_id", "type", "parameters", "delivery_mode",
+        )}
+        cursor = await db.execute(
+            "INSERT INTO events VALUES (?, 'market_trigger', ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(dedupe_key) DO NOTHING",
+            (event_id, rule["id"], rule["market_id"], title or rule["name"], occurred_at,
+             now, json.dumps(snapshot), json.dumps(evidence), dedupe_key),
+        )
+        if cursor.rowcount != 1:
+            return False
+        await db.execute(
+            "INSERT INTO notification_jobs(event_id, mode, status, created_at) VALUES (?, ?, 'pending', ?)",
+            (event_id, rule["delivery_mode"], now),
+        )
+        return True
+
+    async def pending_jobs(self, due: Optional[str] = None, limit: int = -1) -> list[aiosqlite.Row]:
         async with self.connection() as db:
             cursor = await db.execute(
-                "SELECT e.*, j.mode, j.status, j.attempt_count, j.fallback_triggered "
+                "SELECT e.*, j.mode, j.status, j.attempt_count, j.fallback_triggered, j.next_attempt_at "
                 "FROM notification_jobs j JOIN events e ON e.id=j.event_id "
-                "WHERE j.status IN ('pending','sending') ORDER BY e.created_at"
+                "WHERE j.status IN ('pending','sending') AND "
+                "(? IS NULL OR j.next_attempt_at IS NULL OR j.next_attempt_at<=?) "
+                "ORDER BY e.created_at, e.id LIMIT ?",
+                (due, due, limit),
             )
             return await cursor.fetchall()
+
+    async def next_job_due(self) -> Optional[str]:
+        async with self.connection() as db:
+            async with db.execute(
+                "SELECT min(next_attempt_at) FROM notification_jobs WHERE status IN ('pending','sending')"
+            ) as cursor:
+                return (await cursor.fetchone())[0]
 
     async def list_rules(self, filters: Optional[Dict[str, str]] = None, limit: int = 20, offset: int = 0) -> list[aiosqlite.Row]:
         filters = filters or {}
@@ -192,10 +206,15 @@ class Database:
                 )
                 await db.commit()
 
-    async def save_rule(self, rule: Dict[str, Any], expected_version: Optional[int] = None) -> bool:
+    async def save_rule(self, rule: Dict[str, Any], expected_version: Optional[int] = None,
+                        *, effective_clock=None) -> bool:
         async with self.write_lock:
             async with self.connection() as db:
                 await db.execute("BEGIN IMMEDIATE")
+                previous = None
+                if rule["type"] == "cvd_divergence" and expected_version is not None:
+                    async with db.execute("SELECT lifecycle, parameters FROM rules WHERE id=?", (rule["id"],)) as cursor:
+                        previous = await cursor.fetchone()
                 if expected_version is None:
                     await db.execute(
                         "INSERT INTO rules(id, version, name, market_id, type, parameters, delivery_mode, "
@@ -214,6 +233,11 @@ class Database:
                     if cursor.rowcount != 1:
                         await db.rollback()
                         return False
+                if rule["type"] == "cvd_divergence" and (
+                    previous is None or previous["lifecycle"] != rule["lifecycle"]
+                    or json.loads(previous["parameters"]) != rule["parameters"]
+                ):
+                    await set_effective_line(db, rule, effective_clock() if effective_clock else None)
                 await db.commit()
                 return True
 
@@ -342,7 +366,7 @@ class Database:
                 await db.commit()
 
     async def update_job(self, event_id: str, **values: Any) -> None:
-        allowed = {"status", "attempt_count", "final_channel", "fallback_triggered", "last_attempt_at", "accepted_at", "error_code"}
+        allowed = {"status", "attempt_count", "final_channel", "fallback_triggered", "last_attempt_at", "accepted_at", "error_code", "next_attempt_at"}
         changes = {key: value for key, value in values.items() if key in allowed}
         if not changes:
             return

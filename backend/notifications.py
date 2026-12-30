@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any, Dict, Optional
+from urllib.parse import quote
 
 import aiosmtplib
 import httpx
 
 from backend.settings import Settings
-from backend.storage import Database, utc_now
+from backend.storage import Database
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _utc_clock() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _timestamp(value: datetime) -> str:
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _parse_time(value: str) -> datetime:
@@ -49,59 +62,91 @@ class SMTPConfig:
 
 
 class NotificationWorker:
-    def __init__(self, database: Database, settings: Settings) -> None:
+    def __init__(self, database: Database, settings: Settings, clock=_utc_clock) -> None:
         self.database = database
         self.settings = settings
+        self.clock = clock
         self.wake = asyncio.Event()
         self.client = settings.http_client(settings.bark_server_url, timeout=4)
+
+    def clock_text(self) -> str:
+        return _timestamp(self.clock())
 
     async def run(self) -> None:
         while True:
             self.wake.clear()
-            jobs = await self.database.pending_jobs()
-            if not jobs:
-                try:
-                    await asyncio.wait_for(self.wake.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    pass
+            jobs = await self.database.pending_jobs(self.clock_text(), limit=4)
+            if jobs:
+                outcomes = await asyncio.gather(*(self.deliver(dict(job)) for job in jobs), return_exceptions=True)
+                errors = [type(result).__name__ for result in outcomes if isinstance(result, Exception)]
+                if errors:
+                    LOGGER.warning("Notification job processing failed: %s", ", ".join(errors))
+                    await asyncio.sleep(1)
                 continue
-            for job in jobs:
-                await self.deliver(dict(job))
+            due = await self.database.next_job_due()
+            timeout = min(5, max(0.01, (_parse_time(due) - self.clock()).total_seconds())) if due else 5
+            try:
+                await asyncio.wait_for(self.wake.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+
+    async def _expire(self, job: Dict[str, Any]) -> bool:
+        if self.clock() - _parse_time(job["occurred_at"]) <= timedelta(minutes=15):
+            return False
+        await self.database.update_job(job["id"], status="expired", error_code="expired", next_attempt_at=None)
+        return True
+
+    def _message(self, job: Dict[str, Any]) -> tuple[str, str]:
+        link = f"{self.settings.public_base_url.rstrip('/')}/#event={quote(job['id'], safe='')}"
+        evidence = json.loads(job["evidence"]) if job.get("evidence") else {}
+        if evidence.get("kind") == "cvd_divergence":
+            label = "低点" if evidence["direction"] == "bottom" else "高点"
+            delta = evidence["delta_qty"]
+            signed_delta = delta if delta.startswith("-") else f"+{delta}"
+            body = (
+                f"{label} {evidence['a']['price']} → {evidence['b']['price']} USDT，"
+                f"聚合 CVD 变化 {signed_delta} {evidence['asset']}\n"
+                f"Binance + OKX + Bybit · {evidence['confirmed_at']} 确认\n{link}"
+            )
+        else:
+            body = f"{job['title']}\n触发时间：{job['occurred_at']}\n{link}"
+        return link, body
 
     async def deliver(self, job: Dict[str, Any]) -> None:
-        event_id = job["id"]
-        if datetime.now(timezone.utc) - _parse_time(job["occurred_at"]) > timedelta(minutes=15):
-            await self.database.update_job(event_id, status="expired", error_code="expired")
+        """Send one due attempt and persist the next attempt time."""
+        if await self._expire(job):
             return
-        link = f"{self.settings.public_base_url.rstrip('/')}/events/{event_id}"
-        body = f"{job['title']}\n触发时间：{job['occurred_at']}\n{link}"
-        if job["mode"] == "email":
+        event_id = job["id"]
+        link, body = self._message(job)
+        count = job.get("attempt_count", 0)
+        if job["mode"] == "email" or count >= 4:
+            fallback = job["mode"] != "email"
+            await self.database.update_job(event_id, status="sending", fallback_triggered=fallback,
+                                           last_attempt_at=self.clock_text(), next_attempt_at=None)
+            if await self._expire(job):
+                return
             accepted = await self._send_email(job["title"], body)
             await self.database.update_job(
                 event_id, status="channel_accepted" if accepted else "failed",
-                final_channel="email" if accepted else None, accepted_at=utc_now() if accepted else None,
-                error_code=None if accepted else "email_delivery_failed",
+                final_channel="email" if accepted else None, accepted_at=self.clock_text() if accepted else None,
+                error_code=None if accepted else ("delivery_failed" if fallback else "email_delivery_failed"),
             )
             return
 
-        await self.database.update_job(event_id, status="sending")
-        for attempt in range(4):
-            await self.database.update_job(event_id, attempt_count=attempt + 1, last_attempt_at=utc_now())
-            accepted = await self._send_bark(job["title"], body, link, job["mode"])
-            if accepted:
-                await self.database.update_job(
-                    event_id, status="channel_accepted", final_channel="bark", accepted_at=utc_now(), error_code=None
-                )
-                return
-            if attempt < 3:
-                await asyncio.sleep(attempt + 1)
-
-        accepted = await self._send_email(job["title"], body)
-        await self.database.update_job(
-            event_id, status="channel_accepted" if accepted else "failed", final_channel="email" if accepted else None,
-            fallback_triggered=True, accepted_at=utc_now() if accepted else None,
-            error_code=None if accepted else "delivery_failed",
-        )
+        attempt = count + 1
+        await self.database.update_job(event_id, status="sending", attempt_count=attempt,
+                                       last_attempt_at=self.clock_text(), next_attempt_at=None)
+        if await self._expire(job):
+            return
+        accepted = await self._send_bark(job["title"], body, link, job["mode"])
+        if accepted:
+            await self.database.update_job(
+                event_id, status="channel_accepted", final_channel="bark", accepted_at=self.clock_text(), error_code=None,
+            )
+        elif attempt < 4:
+            await self.database.update_job(
+                event_id, next_attempt_at=_timestamp(self.clock() + timedelta(seconds=attempt)),
+            )
 
     async def _send_bark(self, title: str, body: str, url: str, mode: str) -> bool:
         base_url = self.settings.bark_server_url.rstrip("/")
@@ -116,7 +161,7 @@ class NotificationWorker:
             if not response.is_success:
                 return False
             data = response.json()
-            return data.get("code") == 200 and data.get("message") == "success"
+            return isinstance(data, dict) and data.get("code") == 200 and data.get("message") == "success"
         except (httpx.HTTPError, ValueError):
             return False
 

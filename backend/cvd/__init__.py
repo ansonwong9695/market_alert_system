@@ -1,0 +1,1 @@
+"""Three-venue perpetual CVD."""

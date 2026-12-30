@@ -430,7 +430,9 @@ function App() {
   const [testBusy, setTestBusy] = useState("");
   const [search, setSearch] = useState("");
 
-  useEffect(() => window.scrollTo(0, 0), [view]);
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [view]);
 
   const notify = useCallback((message: string) => {
     setToast(message);

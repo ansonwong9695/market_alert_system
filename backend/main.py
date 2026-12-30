@@ -1,4 +1,4 @@
-"""FastAPI application and orchestration for the first backend milestone."""
+"""FastAPI application and market alert runtime."""
 
 from __future__ import annotations
 
@@ -12,21 +12,30 @@ import os
 import secrets
 from time import time_ns
 import uuid
+from urllib.parse import quote
 from typing import Any, Dict, Optional
 
 from fastapi import Body, FastAPI, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
+from pydantic import ValidationError
+
+from backend.cvd.contracts import ASSETS, CvdParameters, CvdStatusResponse, Interval, market_id as cvd_market_id
+from backend.cvd.service import CvdService, timestamp
 from backend.market_data import BinanceMarketData
 from backend.notifications import NotificationWorker
 from backend.rules import PriceLevelRule, PriceMoveRule, Tick, Trigger, completes_on_trigger
-from backend.schemas import CreateRuleRequest, LoginRequest, NotificationTestRequest, UpdateRuleRequest
+from backend.schemas import (
+    CreateRuleRequest, ErrorEnvelope, EventDetail, EventPage, LoginRequest,
+    NotificationTestRequest, RulePage, RuleResponse, UpdateRuleRequest,
+)
 from backend.settings import Settings
 from backend.storage import Database, utc_now
 
 
-def _rule_dict(row: Any) -> Dict[str, Any]:
+def _rule_dict(row: Any, active_runtime=None) -> Dict[str, Any]:
+    active_runtime = active_runtime or runtime
     rule = {
         "id": row["id"], "version": row["version"], "name": row["name"],
         "market_id": row["market_id"], "type": row["type"],
@@ -34,16 +43,20 @@ def _rule_dict(row: Any) -> Dict[str, Any]:
         "lifecycle": row["lifecycle"], "created_at": row["created_at"], "updated_at": row["updated_at"],
     }
     if rule["lifecycle"] != "active":
-        monitor_status, monitor_reason = "idle", None
+        monitor_status = "idle"
+        monitor_reason = ("仅观察，不发通知" if rule["type"] == "cvd_divergence"
+                          and active_runtime.settings.cvd_mode == "observe" else None)
+    elif rule["type"] == "cvd_divergence":
+        monitor_status, monitor_reason = active_runtime.cvd.rule_monitor(rule)
     else:
-        health = runtime.market_data.health.get(rule["market_id"])
+        health = active_runtime.market_data.health.get(rule["market_id"])
         if health is None or health["status"] in ("disconnected", "unavailable"):
             monitor_status = "data_unavailable"
             monitor_reason = health.get("reason") if health else "尚未取得该盘口的行情状态"
         else:
             monitor_status, monitor_reason = "monitoring", health.get("reason") if health["status"] == "stale" else None
             if rule["type"] == "price_move":
-                engine = runtime.engines.get(rule["id"])
+                engine = active_runtime.engines.get(rule["id"])
                 if not isinstance(engine, PriceMoveRule) or not engine.warmed_up:
                     monitor_status = "warming_up"
                 else:
@@ -146,6 +159,8 @@ def _runtime_rule(rule: Dict[str, Any], notify_if_inside_on_enable: bool = False
             ),
             repeat=params.get("repeat", False),
         )
+    if rule["type"] != "price_move":
+        return None
     return PriceMoveRule(
         rule["id"], rule["market_id"], params["window_seconds"],
         up_pct=Decimal(params["up_pct"]) if params.get("up_pct") is not None else None,
@@ -160,11 +175,13 @@ class Runtime:
         self.db = Database(settings.database_path)
         self.market_data = BinanceMarketData(self.on_tick, self.on_disconnect, settings)
         self.notifications = NotificationWorker(self.db, settings)
+        self.cvd = CvdService(settings, self.db, self.notifications.wake)
         self.rules: Dict[str, Dict[str, Any]] = {}
         self.engines: Dict[str, Any] = {}
         self.market_task: Optional[asyncio.Task] = None
         self.notification_task: Optional[asyncio.Task] = None
         self.health_task: Optional[asyncio.Task] = None
+        self.cvd_task: Optional[asyncio.Task] = None
         self.login_failures = defaultdict(deque)
         self.notification_tests = defaultdict(deque)
 
@@ -173,20 +190,25 @@ class Runtime:
         await self.db.initialize()
         # SQLite treats a negative LIMIT as unbounded. Load every active rule at startup.
         for row in await self.db.list_rules({"lifecycle": "active"}, limit=-1):
-            rule = _rule_dict(row)
+            rule = _rule_dict(row, self)
             self.rules[rule["id"]] = rule
-            self.engines[rule["id"]] = _runtime_rule(rule)
+            self.cvd.sync_rule(rule)
+            engine = _runtime_rule(rule)
+            if engine is not None:
+                self.engines[rule["id"]] = engine
         self.market_task = asyncio.create_task(self.market_data.run(), name="binance-market-data")
         self.notification_task = asyncio.create_task(self.notifications.run(), name="notifications")
         self.health_task = asyncio.create_task(self.refresh_health_status(), name="market-health")
+        if self.settings.cvd_mode != "off":
+            self.cvd_task = asyncio.create_task(self.cvd.run(), name="cvd")
 
     async def stop(self) -> None:
         self.market_data.stop()
-        for task in (self.market_task, self.notification_task, self.health_task):
+        for task in (self.market_task, self.notification_task, self.health_task, self.cvd_task):
             if task:
                 task.cancel()
         await asyncio.gather(
-            *(task for task in (self.market_task, self.notification_task, self.health_task) if task),
+            *(task for task in (self.market_task, self.notification_task, self.health_task, self.cvd_task) if task),
             return_exceptions=True,
         )
         await self.notifications.close()
@@ -203,11 +225,9 @@ class Runtime:
             await asyncio.sleep(1)
 
     async def on_tick(self, market_id: str, tick: Tick) -> None:
-        for rule_id, rule in list(self.rules.items()):
-            if rule["market_id"] != market_id or rule["lifecycle"] != "active":
-                continue
-            engine = self.engines.get(rule_id)
-            if engine is None:
+        for rule_id, engine in list(self.engines.items()):
+            rule = self.rules.get(rule_id)
+            if rule is None or rule["market_id"] != market_id or rule["lifecycle"] != "active":
                 continue
             results = engine.evaluate(tick)
             triggers = results if isinstance(results, list) else ([results] if results else [])
@@ -224,11 +244,10 @@ class Runtime:
                     self.notifications.wake.set()
 
     async def on_disconnect(self, market_id: str) -> None:
-        for rule_id, rule in self.rules.items():
+        for rule_id, engine in self.engines.items():
+            rule = self.rules[rule_id]
             if rule["market_id"] == market_id and rule["lifecycle"] == "active":
-                engine = self.engines.get(rule_id)
-                if engine is not None:
-                    engine.reset()
+                engine.reset()
 
 
 def _evidence(trigger: Trigger) -> Dict[str, Any]:
@@ -258,7 +277,7 @@ async def lifespan(_: FastAPI):
         await runtime.stop()
 
 
-app = FastAPI(title="Market Alert System API", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="Market Alert System API", version="2.0.0", lifespan=lifespan)
 
 
 def _error(status: int, code: str, message: str, fields: Optional[Dict[str, str]] = None) -> JSONResponse:
@@ -275,6 +294,7 @@ async def request_validation_error(_: Request, exc: RequestValidationError) -> J
     fields = {}
     for error in exc.errors():
         location = [str(item) for item in error.get("loc", ()) if item != "body"]
+        location = [part for part in location if part not in ("price_level", "price_move", "cvd_divergence")]
         if location:
             fields[".".join(location)] = "invalid"
     return _error(422, "invalid_parameters", "请求参数无效", fields or None)
@@ -470,8 +490,61 @@ async def data_health(
     return {"as_of": utc_now(), "items": items}
 
 
+API_ERRORS = {
+    400: {"model": ErrorEnvelope, "description": "JSON 格式无效"},
+    401: {"model": ErrorEnvelope, "description": "需要登录"},
+    403: {"model": ErrorEnvelope, "description": "来源或 CSRF 校验失败"},
+    404: {"model": ErrorEnvelope, "description": "资源不存在"},
+    409: {"model": ErrorEnvelope, "description": "版本或状态冲突"},
+    422: {"model": ErrorEnvelope, "description": "参数无效或组合未开放"},
+    503: {"model": ErrorEnvelope, "description": "服务暂不可用"},
+}
+
+
+@app.get(
+    "/v1/cvd/status",
+    summary="查询三所 CVD 数据状态",
+    description="从内存返回收盘质量、分所历史回补进度、支持组合、预热状态和候选背离。",
+    response_model=CvdStatusResponse,
+    responses={code: API_ERRORS[code] for code in (401, 404, 422, 503)},
+    tags=["CVD"],
+)
+async def cvd_status(
+    request: Request,
+    market_id: Optional[str] = Query(None, description="只返回指定的 Binance 永续盘口"),
+    interval: Optional[Interval] = Query(None, description="只返回指定的 UTC 收盘周期"),
+) -> Any:
+    auth = await _authorized(request)
+    if isinstance(auth, JSONResponse):
+        return auth
+    assets = [asset for asset in ASSETS if market_id is None or cvd_market_id(asset) == market_id]
+    if not assets:
+        return _error(404, "not_found", "盘口不存在")
+    if runtime.cvd_task is not None and runtime.cvd_task.done():
+        return _error(503, "service_unavailable", "CVD 状态服务暂不可用")
+    now = runtime.cvd.clock()
+    intervals = (interval,) if interval else ("15m", "1h", "4h")
+    return {"as_of": timestamp(now), "mode": runtime.settings.cvd_mode,
+            "items": [runtime.cvd.status(asset, period, now) for asset in assets for period in intervals]}
+
+
+def _check_cvd_parameters(market: Dict[str, Any], params: Any):
+    try:
+        parsed = CvdParameters.model_validate(params)
+    except ValidationError as exc:
+        fields = {"parameters." + ".".join(map(str, error["loc"])): "invalid" for error in exc.errors()}
+        return _error(422, "invalid_parameters", "CVD 参数无效", fields)
+    issue = runtime.cvd.check_parameters(market["coin"], parsed)
+    if issue:
+        message, field, code = issue
+        return _error(422, "invalid_parameters", message, {field: code})
+    return parsed.model_dump()
+
+
 @app.get(
     "/v1/rules",
+    response_model=RulePage,
+    responses={code: API_ERRORS[code] for code in (401, 422)},
     summary="分页查询规则",
     description="按盘口、规则类型和生命周期状态筛选规则，结果按创建时间倒序返回。急涨急跌规则在冷却期间仍属于 active。",
     tags=["规则"],
@@ -479,7 +552,7 @@ async def data_health(
 async def list_rules(
     request: Request,
     market_id: Optional[str] = Query(None, description="按盘口 ID 筛选"),
-    type: Optional[str] = Query(None, description="规则类型，可选 price_level 或 price_move"),
+    type: Optional[str] = Query(None, description="规则类型，可选 price_level、price_move 或 cvd_divergence"),
     lifecycle: Optional[str] = Query(None, description="规则状态，可选 active、paused 或 completed"),
     page: int = Query(1, ge=1, description="页码，从 1 开始"),
     limit: int = Query(20, ge=1, le=100, description="每页条数，范围 1–100"),
@@ -489,7 +562,7 @@ async def list_rules(
         return auth
     if page < 1 or not 1 <= limit <= 100:
         return _error(422, "invalid_parameters", "page/limit 超出范围")
-    if type is not None and type not in ("price_level", "price_move"):
+    if type is not None and type not in ("price_level", "price_move", "cvd_divergence"):
         return _error(422, "invalid_parameters", "规则类型无效")
     if lifecycle is not None and lifecycle not in ("active", "paused", "completed"):
         return _error(422, "invalid_parameters", "规则状态无效")
@@ -502,8 +575,10 @@ async def list_rules(
 @app.post(
     "/v1/rules",
     status_code=201,
+    response_model=RuleResponse,
+    responses={code: API_ERRORS[code] for code in (400, 401, 403, 422)},
     summary="创建规则",
-    description="创建到价或急涨急跌规则。规则类型和盘口创建后不可修改，需要变更时请复制新建。",
+    description="创建到价、急涨急跌或 CVD 背离规则。规则类型和盘口创建后不可修改，需要变更时请复制新建。",
     response_description="创建后的规则详情",
     tags=["规则"],
 )
@@ -520,16 +595,21 @@ async def create_rule(
     data = payload.model_dump()
     market_id = data.get("market_id")
     market = runtime.market_data.markets.get(market_id) if isinstance(market_id, str) else None
-    if market is None or market.get("availability") != "supported":
+    if market is None or data["type"] != "cvd_divergence" and market.get("availability") != "supported":
         return _error(422, "invalid_parameters", "盘口不可配置", {"market_id": "market_unavailable"})
     name = str(data.get("name", "")).strip()
     if not name or len(name) > 80:
         return _error(422, "invalid_parameters", "规则名称长度必须为 1–80 字符", {"name": "invalid_length"})
     kind, params = data.get("type"), data.get("parameters", {})
-    try:
-        params = _validate_parameters(kind, params, market)
-    except (KeyError, ValueError, TypeError, InvalidOperation):
-        return _error(422, "invalid_parameters", "规则参数无效或不符合盘口 tick_size")
+    if kind == "cvd_divergence":
+        params = _check_cvd_parameters(market, params)
+        if isinstance(params, JSONResponse):
+            return params
+    else:
+        try:
+            params = _validate_parameters(kind, params, market)
+        except (KeyError, ValueError, TypeError, InvalidOperation):
+            return _error(422, "invalid_parameters", "规则参数无效或不符合盘口 tick_size")
     mode = data.get("delivery_mode", "normal")
     if mode not in ("normal", "ring") or mode == "ring" and not runtime.settings.bark_ring_enabled:
         return _error(422, "invalid_parameters", "所选通知方式未配置")
@@ -542,16 +622,21 @@ async def create_rule(
             "parameters": params, "delivery_mode": mode, "lifecycle": lifecycle,
             "created_at": now, "updated_at": now}
     await runtime.db.save_market(market)
-    await runtime.db.save_rule(rule)
+    await runtime.db.save_rule(rule, effective_clock=runtime.cvd.clock)
     runtime.rules[rule_id] = rule
+    runtime.cvd.sync_rule(rule)
     if lifecycle == "active":
-        runtime.engines[rule_id] = _runtime_rule(rule, notify_if_inside_on_enable=True)
+        engine = _runtime_rule(rule, notify_if_inside_on_enable=True)
+        if engine is not None:
+            runtime.engines[rule_id] = engine
     response.headers["Location"] = f"/v1/rules/{rule_id}"
     return _rule_dict({**rule, "parameters": json.dumps(params)})
 
 
 @app.get(
     "/v1/rules/{rule_id}",
+    response_model=RuleResponse,
+    responses={code: API_ERRORS[code] for code in (401, 404)},
     summary="查询规则详情",
     description="返回规则配置、生命周期和监控状态。急涨急跌的所有已配置方向都在冷却时，monitor_status 为 cooling。",
     tags=["规则"],
@@ -569,6 +654,8 @@ async def get_rule(
 
 @app.patch(
     "/v1/rules/{rule_id}",
+    response_model=RuleResponse,
+    responses={code: API_ERRORS[code] for code in (400, 401, 403, 404, 409, 422)},
     summary="修改规则",
     description="使用 version 做乐观并发控制，修改规则名称、通知方式、启用状态或完整参数。",
     response_description="修改后的规则详情",
@@ -610,7 +697,15 @@ async def patch_rule(
         if mode not in ("normal", "ring") or mode == "ring" and not runtime.settings.bark_ring_enabled:
             return _error(422, "invalid_parameters", "所选通知方式未配置")
         updated["delivery_mode"] = mode
-    if "parameters" in changes:
+    if updated["type"] == "cvd_divergence" and (
+        "parameters" in changes or changes.get("enabled") is True and current["lifecycle"] == "paused"
+    ):
+        market = runtime.market_data.markets[updated["market_id"]]
+        params = _check_cvd_parameters(market, changes.get("parameters", updated["parameters"]))
+        if isinstance(params, JSONResponse):
+            return params
+        updated["parameters"] = params
+    elif "parameters" in changes:
         market = runtime.market_data.markets.get(updated["market_id"])
         if market is None or market.get("availability") != "supported":
             return _error(422, "invalid_parameters", "盘口不可配置")
@@ -625,7 +720,9 @@ async def patch_rule(
     updated["version"] += 1
     updated["updated_at"] = utc_now()
     try:
-        condition_changed = "parameters" in changes
+        condition_changed = ("parameters" in changes and (
+            updated["type"] != "cvd_divergence" or updated["parameters"] != current["parameters"]
+        ))
         lifecycle_changed = updated["lifecycle"] != current["lifecycle"]
         if updated["lifecycle"] != "active":
             engine = None
@@ -637,11 +734,13 @@ async def patch_rule(
                 engine = _runtime_rule(updated)
     except (KeyError, TypeError, ValueError, InvalidOperation):
         return _error(422, "invalid_parameters", "parameters 与规则类型不匹配")
-    if not await runtime.db.save_rule(updated, expected_version=current["version"]):
+    if not await runtime.db.save_rule(updated, expected_version=current["version"],
+                                      effective_clock=runtime.cvd.clock):
         if await runtime.db.get_rule(rule_id) is None:
             return _error(404, "not_found", "规则不存在")
         return _error(409, "version_conflict", "规则版本已变化")
     runtime.rules[rule_id] = updated
+    runtime.cvd.sync_rule(updated)
     if engine is None:
         runtime.engines.pop(rule_id, None)
     else:
@@ -675,7 +774,9 @@ async def delete_rule(
         return _error(404, "not_found", "规则不存在")
     if result == "version_conflict":
         return _error(409, "version_conflict", "规则版本已变化")
-    runtime.rules.pop(rule_id, None)
+    removed = runtime.rules.pop(rule_id, None)
+    if removed and removed["type"] == "cvd_divergence":
+        runtime.cvd.remove_rule(rule_id, removed["market_id"])
     runtime.engines.pop(rule_id, None)
     return Response(status_code=204)
 
@@ -739,6 +840,8 @@ def _event_json(row: Any, detail: bool = False) -> Dict[str, Any]:
 
 @app.get(
     "/v1/events",
+    response_model=EventPage,
+    responses={code: API_ERRORS[code] for code in (401, 422)},
     summary="分页查询事件",
     description="查询行情触发事件和通知测试事件，并返回通知投递状态。",
     tags=["事件"],
@@ -783,6 +886,9 @@ async def list_events(
 
 @app.get(
     "/v1/events/{event_id}",
+    response_model=EventDetail,
+    response_model_exclude_unset=True,
+    responses={code: API_ERRORS[code] for code in (401, 404)},
     summary="查询事件详情",
     description="返回不可变的规则快照、触发证据和 Bark/邮件投递状态。",
     tags=["事件"],
@@ -795,4 +901,15 @@ async def get_event(
     if isinstance(auth, JSONResponse):
         return auth
     row = await runtime.db.get_event(event_id)
-    return _event_json(row, True) if row else _error(404, "not_found", "事件不存在")
+    if row is None:
+        return _error(404, "not_found", "事件不存在")
+    event = _event_json(row, True)
+    if event["evidence"] and event["evidence"]["kind"] == "cvd_divergence":
+        event["data_revised"] = await runtime.cvd.store.data_revised(event["evidence"])
+    return event
+
+
+@app.get("/events/{event_id}", include_in_schema=False)
+async def legacy_event_link(event_id: str) -> RedirectResponse:
+    base = runtime.settings.public_base_url.rstrip("/")
+    return RedirectResponse(f"{base}/#event={quote(event_id, safe='')}", status_code=302)

@@ -61,6 +61,12 @@ MAIL_TO='收件邮箱地址'
 
 Bark 初次发送及三次重试耗尽后会通过 SMTP 兜底。`channel_accepted` 表示 SMTP 服务器接收了邮件，实际收件需检查邮箱。真实授权码和实际收件验收仍需在本地完成。
 
+## 第二版 CVD
+
+默认 `CVD_MODE=off`。首次联调可在 `.env` 设为 `CVD_MODE=observe`，保留 BTC、15m 和底背离的默认范围，重启单 Worker。收盘采集通过同一 `HTTPS_PROXY` 连接 Binance、OKX、Bybit 和 Bybit 日归档，通过 `wss_proxy` 连接 Bybit 公开成交流。
+
+[后端联调与迁移说明](backend/cvd/README.md)
+
 ## 测试
 
 ```zsh

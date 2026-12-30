@@ -5,6 +5,8 @@ from typing import Literal
 from urllib.request import getproxies, proxy_bypass, proxy_bypass_environment
 
 import httpx
+
+from backend.cvd.contracts import ASSETS, INTERVALS, Mode
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -23,6 +25,22 @@ class Settings(BaseSettings):
     app_password: SecretStr = SecretStr("")
     public_base_url: str = ""
     database_path: str = "./data/alerts.db"
+
+    cvd_mode: Mode = "off"
+    cvd_symbols: str = "BTC"
+    cvd_intervals: str = "15m"
+    cvd_directions: str = "bottom"
+    cvd_retention_days: int = Field(default=90, ge=7)
+
+    @field_validator("cvd_symbols", "cvd_intervals", "cvd_directions")
+    @classmethod
+    def validate_cvd_scope(cls, value: str, info):
+        allowed = {"cvd_symbols": ASSETS, "cvd_intervals": INTERVALS,
+                   "cvd_directions": ("bottom", "top", "both")}[info.field_name]
+        items = tuple(dict.fromkeys(item.strip() for item in value.split(",")))
+        if not all(item in allowed for item in items):
+            raise ValueError("unsupported CVD scope")
+        return ",".join(items)
 
     bark_server_url: str = "https://api.day.app"
     bark_device_key: SecretStr = SecretStr("")

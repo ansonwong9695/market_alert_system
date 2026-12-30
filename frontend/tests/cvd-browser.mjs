@@ -301,6 +301,14 @@ async function checkViewport(browser, width) {
   try {
     const page = await context.newPage();
     page.setDefaultTimeout(5000);
+    // Some browsers return a promise from scrollTo.
+    await page.addInitScript(() => {
+      const scrollTo = window.scrollTo.bind(window);
+      window.scrollTo = (...args) => {
+        scrollTo(...args);
+        return Promise.resolve();
+      };
+    });
     const pageErrors = [];
     page.on("pageerror", (error) => pageErrors.push(error.message));
     page.on("console", (message) => {
