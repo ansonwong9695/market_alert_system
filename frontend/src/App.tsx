@@ -9,6 +9,7 @@ import {
   CircleHelp,
   Clock3,
   Copy,
+  Database,
   LayoutDashboard,
   LogOut,
   Plus,
@@ -24,8 +25,23 @@ import {
   X,
 } from "lucide-react";
 
-const API = "/v1";
+import { ApiError, request } from "./api";
+import { CvdEvidence } from "./cvd/CvdEvidence";
+import { CvdRuleFields } from "./cvd/CvdRuleFields";
+import { CvdHealthPage, CvdModeNotice, CvdRuleStatus } from "./cvd/CvdStatus";
+import { directionNames, statusFor, waits } from "./cvd/format";
+import {
+  coverageId,
+  type CvdEvidence as CvdEvidenceSnapshot,
+  type CvdParameters,
+  type CvdStatusResponse,
+  type CvdStatusState,
+  type Direction,
+  type Interval,
+} from "./cvd/types";
+
 const DELETE_DELAY_MS = 10_000;
+const PAGE_SIZE = 100;
 type Mode = "normal" | "ring";
 type Market = {
   id: string;
@@ -35,14 +51,18 @@ type Market = {
   tick_size: string | null;
   reason: string | null;
 };
-type Rule = {
+type PriceParameters = Record<string, string | number | boolean | null>;
+type RuleSnapshot = {
   id: string;
   version: number;
   name: string;
   market_id: string;
-  type: "price_level" | "price_move";
-  parameters: Record<string, string | number | boolean | null>;
   delivery_mode: Mode;
+} & (
+  | { type: "price_level" | "price_move"; parameters: PriceParameters }
+  | { type: "cvd_divergence"; parameters: CvdParameters }
+);
+type Rule = RuleSnapshot & {
   lifecycle: "active" | "paused" | "completed";
   monitor_status: string;
   monitor_reason: string | null;
@@ -72,8 +92,12 @@ type Event = {
   occurred_at: string;
   created_at: string;
   delivery: Delivery;
-  rule_snapshot?: Record<string, unknown> | null;
-  evidence?: Record<string, unknown> | null;
+  rule_snapshot?: RuleSnapshot | null;
+  evidence?:
+    | CvdEvidenceSnapshot
+    | (Record<string, unknown> & { kind: "price_level" | "price_move" })
+    | null;
+  data_revised?: boolean | null;
 };
 type Health = {
   market_id: string;
@@ -92,10 +116,38 @@ type LatestPrice = {
 };
 type Session = { username: string; csrf_token: string; expires_at: string };
 type Page<T> = { items: T[]; page: number; limit: number; total: number };
-type View = "rules" | "events" | "health";
+
+async function listRules() {
+  const first = await request<Page<Rule>>(`/rules?page=1&limit=${PAGE_SIZE}`);
+  const rules = new Map(first.items.map((rule) => [rule.id, rule]));
+  const pages = Math.ceil(first.total / first.limit);
+  for (let page = 2; page <= pages; page++) {
+    const next = await request<Page<Rule>>(
+      `/rules?page=${page}&limit=${PAGE_SIZE}`,
+    );
+    for (const rule of next.items) rules.set(rule.id, rule);
+  }
+  return [...rules.values()];
+}
+
+async function listEvents(page: number) {
+  const result = await request<Page<Event>>(
+    `/events?page=${page}&limit=${PAGE_SIZE}`,
+  );
+  const last = Math.max(1, Math.ceil(result.total / result.limit));
+  return page <= last
+    ? result
+    : request<Page<Event>>(`/events?page=${last}&limit=${PAGE_SIZE}`);
+}
+
+type View = "rules" | "events" | "health" | "cvd-health";
 type Draft = {
   market_id: string;
-  type: "price_level" | "price_move";
+  type: Rule["type"];
+  cvd_name: string;
+  cvd_interval: Interval;
+  cvd_direction: Direction;
+  enabled: boolean;
   direction: string;
   target_price: string;
   lower: string;
@@ -112,6 +164,10 @@ type Draft = {
 const emptyDraft = (marketId = ""): Draft => ({
   market_id: marketId,
   type: "price_level",
+  cvd_name: "",
+  cvd_interval: "15m",
+  cvd_direction: "bottom",
+  enabled: true,
   direction: "up",
   target_price: "",
   lower: "",
@@ -125,6 +181,17 @@ const emptyDraft = (marketId = ""): Draft => ({
   delivery_mode: "normal",
 });
 function draftFromRule(rule: Rule): Draft {
+  if (rule.type === "cvd_divergence") {
+    return {
+      ...emptyDraft(rule.market_id),
+      type: rule.type,
+      cvd_name: rule.name,
+      cvd_interval: rule.parameters.interval,
+      cvd_direction: rule.parameters.direction,
+      enabled: rule.lifecycle === "active",
+      delivery_mode: rule.delivery_mode,
+    };
+  }
   return {
     ...emptyDraft(rule.market_id),
     type: rule.type,
@@ -143,7 +210,14 @@ function draftFromRule(rule: Rule): Draft {
   };
 }
 
-function ruleParameters(draft: Draft): Rule["parameters"] {
+function ruleParameters(draft: Draft): PriceParameters {
+  if (draft.type === "cvd_divergence") {
+    return {
+      interval: draft.cvd_interval,
+      direction: draft.cvd_direction,
+      coverage_id: coverageId,
+    };
+  }
   if (draft.type === "price_move") {
     return {
       window_seconds: Number(draft.window_seconds),
@@ -212,6 +286,9 @@ const quoteMarkets = (markets: Market[]) =>
 const percentLabel = (value: string) => `${value || "…"}%`;
 const generatedRuleName = (draft: Draft, markets: Market[]) => {
   const coin = coinOf(draft.market_id, markets);
+  if (draft.type === "cvd_divergence") {
+    return `${coin} ${draft.cvd_interval} ${directionNames[draft.cvd_direction]}`;
+  }
   if (draft.type === "price_level") {
     if (draft.direction === "enter_range") {
       const name = `${coin} ${numberLabel(draft.lower)}–${numberLabel(draft.upper)} 区间警报`;
@@ -249,63 +326,101 @@ const statusLabel = (value: string) =>
     idle: "未运行",
   })[value] ?? value;
 
-class ApiError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly code?: string,
-  ) {
-    super(message);
+function dialogKeys(
+  event: React.KeyboardEvent<HTMLElement>,
+  close: () => void,
+) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    close();
+    return;
+  }
+  if (event.key !== "Tab") return;
+  const focusable = Array.from(
+    event.currentTarget.querySelectorAll<HTMLElement>(
+      "button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, a[href]",
+    ),
+  ).filter((element) => element.getClientRects().length > 0);
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && event.target === first && last) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && event.target === last && first) {
+    event.preventDefault();
+    first.focus();
   }
 }
 
-async function request<T>(
-  path: string,
-  options: RequestInit = {},
-  csrf?: string,
-): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (options.body) headers.set("Content-Type", "application/json");
-  if (csrf) headers.set("X-CSRF-Token", csrf);
-  const response = await fetch(`${API}${path}`, {
-    ...options,
-    headers,
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    let message = `请求失败（${response.status}）`;
-    let code: string | undefined;
-    try {
-      const body = await response.json();
-      message = body.error?.message ?? message;
-      code = body.error?.code;
-    } catch {
-      /* keep status message */
-    }
-    throw new ApiError(message, response.status, code);
+function linkedEventId() {
+  const hash = /^#event=(.+)$/.exec(location.hash);
+  const legacy = /^\/events\/([^/]+)\/?$/.exec(location.pathname);
+  const encoded = hash?.[1] ?? legacy?.[1];
+  if (!encoded) return null;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return null;
   }
-  return (response.status === 204 ? undefined : response.json()) as Promise<T>;
 }
+
+function sameParameters(previous: PriceParameters, next: PriceParameters) {
+  return (
+    Object.keys(previous).length === Object.keys(next).length &&
+    Object.keys(next).every((key) => previous[key] === next[key])
+  );
+}
+
+const fieldNames: Record<string, string> = {
+  market_id: "币种",
+  name: "规则名称",
+  "parameters.interval": "周期",
+  "parameters.direction": "背离方向",
+  "parameters.coverage_id": "数据源",
+  delivery_mode: "通知方式",
+  enabled: "启用状态",
+};
 
 function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [checking, setChecking] = useState(true);
-  const [view, setView] = useState<View>("rules");
+  const [view, setView] = useState<View>(() =>
+    linkedEventId() ? "events" : "rules",
+  );
   const [markets, setMarkets] = useState<Market[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
-  const [events, setEvents] = useState<Event[]>([]);
+  const [events, setEvents] = useState<Page<Event>>({
+    items: [],
+    page: 1,
+    total: 0,
+    limit: PAGE_SIZE,
+  });
+  const eventPageRequest = useRef(1);
+  const [eventPageLoading, setEventPageLoading] = useState(false);
   const [health, setHealth] = useState<Health[]>([]);
   const [prices, setPrices] = useState<LatestPrice[]>([]);
   const refreshSequence = useRef(0);
+  const [cvdState, setCvdState] = useState<CvdStatusState>({
+    snapshot: null,
+    error: null,
+  });
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
   const [error, setError] = useState("");
+  const [workspaceError, setWorkspaceError] = useState("");
   const [toast, setToast] = useState("");
-  const [modal, setModal] = useState<"rule" | "event" | null>(null);
+  const [modal, setModal] = useState<"rule" | null>(null);
+  const [eventId, setEventId] = useState(linkedEventId);
+  const [eventError, setEventError] = useState("");
+  const [eventRefresh, setEventRefresh] = useState(0);
   const [selectedEvent, setSelectedEvent] = useState<Event | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft());
   const [editing, setEditing] = useState<Rule | null>(null);
   const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
   const [ruleError, setRuleError] = useState("");
+  const [ruleFields, setRuleFields] = useState<Record<string, string>>({});
+  const [conflict, setConflict] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [pendingDeletes, setPendingDeletes] = useState<PendingDelete[]>([]);
   const deleteTimers = useRef(new Map<string, number>());
@@ -314,6 +429,8 @@ function App() {
   const [filterLife, setFilterLife] = useState("");
   const [testBusy, setTestBusy] = useState("");
   const [search, setSearch] = useState("");
+
+  useEffect(() => window.scrollTo(0, 0), [view]);
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -325,22 +442,63 @@ function App() {
     deleteTimers.current.clear();
   }, []);
   useEffect(() => clearDeleteTimers, [clearDeleteTimers]);
+  const resetSession = useCallback(() => {
+    refreshSequence.current++;
+    clearDeleteTimers();
+    setPendingDeletes([]);
+    setSession(null);
+    setModal(null);
+    setSelectedEvent(null);
+    setMarkets([]);
+    setRules([]);
+    setEvents({ items: [], page: 1, total: 0, limit: PAGE_SIZE });
+    setEventPageLoading(false);
+    eventPageRequest.current = 1;
+    setHealth([]);
+    setPrices([]);
+    setWorkspaceLoading(true);
+    setCvdState({ snapshot: null, error: null });
+    setToast("");
+    setError("");
+    setWorkspaceError("");
+  }, [clearDeleteTimers]);
+
   const reload = useCallback(async () => {
     const sequence = ++refreshSequence.current;
-    setError("");
+    const cvdRequest = request<CvdStatusResponse>("/cvd/status").then(
+      (snapshot) => {
+        if (sequence === refreshSequence.current)
+          setCvdState({ snapshot, error: null });
+      },
+      (cause: unknown) => {
+        if (sequence !== refreshSequence.current) return;
+        if (cause instanceof ApiError && cause.status === 401) {
+          resetSession();
+          return;
+        }
+        setCvdState((current) => ({
+          ...current,
+          error: cause instanceof Error ? cause.message : "请稍后刷新重试。",
+        }));
+      },
+    );
     try {
       const [marketResult, ruleResult, eventResult, healthResult] =
         await Promise.all([
           request<{ items: Market[] }>("/markets"),
-          request<Page<Rule>>("/rules?limit=100"),
-          request<Page<Event>>("/events?limit=100"),
+          listRules(),
+          listEvents(eventPageRequest.current),
           request<{ items: Health[] }>("/data-health"),
         ]);
       if (sequence !== refreshSequence.current) return;
       setMarkets(marketResult.items);
-      setRules(ruleResult.items);
-      setEvents(eventResult.items);
+      setRules(ruleResult);
+      setEvents(eventResult);
+      eventPageRequest.current = eventResult.page;
+      setEventPageLoading(false);
       setHealth(healthResult.items);
+      setWorkspaceLoading(false);
+      setWorkspaceError("");
       const quotes = await Promise.allSettled(
         quoteMarkets(marketResult.items).map(({ id }) =>
           request<LatestPrice>(`/markets/${encodeURIComponent(id)}/price`),
@@ -353,47 +511,104 @@ function App() {
         ),
       );
     } catch (cause) {
-      if (sequence === refreshSequence.current) {
-        setError(cause instanceof Error ? cause.message : "读取数据失败");
+      if (sequence !== refreshSequence.current) return;
+      if (cause instanceof ApiError && cause.status === 401) resetSession();
+      else {
+        setWorkspaceLoading(false);
+        setEventPageLoading(false);
+        setWorkspaceError(
+          cause instanceof Error ? cause.message : "读取数据失败",
+        );
       }
+    } finally {
+      await cvdRequest;
     }
-  }, []);
+  }, [resetSession]);
 
   useEffect(() => {
-    request<Session>("/session")
+    const abort = new AbortController();
+    request<Session>("/session", { signal: abort.signal })
       .then((value) => {
+        if (abort.signal.aborted) return;
         setSession(value);
-        return reload();
+        void reload();
       })
       .catch(() => undefined)
-      .finally(() => setChecking(false));
+      .finally(() => {
+        if (!abort.signal.aborted) setChecking(false);
+      });
+    return () => abort.abort();
   }, [reload]);
 
   useEffect(() => {
     if (!session) return;
-    const timer = window.setInterval(() => {
+    const refreshVisible = () => {
+      if (document.visibilityState === "visible") void reload();
+    };
+    const resume = () => {
+      if (document.visibilityState !== "visible") return;
       void reload();
-    }, 15000);
-    return () => window.clearInterval(timer);
+      setEventRefresh((current) => current + 1);
+    };
+    const timer = window.setInterval(refreshVisible, 15000);
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      document.removeEventListener("visibilitychange", resume);
+      window.clearInterval(timer);
+    };
   }, [session, reload]);
 
   useEffect(() => {
-    if (!location.hash.startsWith("#event=")) return;
-    const id = decodeURIComponent(location.hash.slice(7));
-    if (!session) return;
-    request<Event>(`/events/${encodeURIComponent(id)}`)
-      .then((value) => {
-        setSelectedEvent(value);
-        setModal("event");
-      })
-      .catch((cause) =>
-        setError(cause instanceof Error ? cause.message : "事件不存在"),
-      );
-  }, [session]);
+    const sync = () => {
+      const id = linkedEventId();
+      setEventId(id);
+      if (id) {
+        setView("events");
+        setModal(null);
+      }
+    };
+    window.addEventListener("hashchange", sync);
+    window.addEventListener("popstate", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      window.removeEventListener("popstate", sync);
+    };
+  }, []);
 
+  useEffect(() => {
+    if (!session || !eventId) return;
+    const abort = new AbortController();
+    setEventError("");
+    request<Event>(`/events/${encodeURIComponent(eventId)}`, {
+      signal: abort.signal,
+    })
+      .then((value) => {
+        if (!abort.signal.aborted) setSelectedEvent(value);
+      })
+      .catch((cause) => {
+        if (abort.signal.aborted) return;
+        if (cause instanceof ApiError && cause.status === 401) resetSession();
+        else
+          setEventError(
+            cause instanceof Error ? cause.message : "读取事件失败",
+          );
+      });
+    return () => abort.abort();
+  }, [session, eventId, eventRefresh, resetSession]);
+
+  const resetRuleFeedback = () => {
+    setRuleError("");
+    setRuleFields({});
+    setConflict(false);
+  };
+  const setRuleDraft: typeof setDraft = (next) => {
+    setDraft(next);
+    setRuleError("");
+    setRuleFields({});
+  };
   const openCreate = (source?: Rule) => {
     setEditing(null);
-    setRuleError("");
+    resetRuleFeedback();
     if (!source)
       setDraft(
         emptyDraft(
@@ -402,18 +617,18 @@ function App() {
             "",
         ),
       );
-    else setDraft(draftFromRule(source));
+    else setDraft({ ...draftFromRule(source), enabled: true });
     setModal("rule");
   };
   const openEdit = (rule: Rule) => {
     setEditing(rule);
-    setRuleError("");
+    resetRuleFeedback();
     setDraft(draftFromRule(rule));
     setModal("rule");
   };
   const saveRule = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!session || busy) return;
+    if (!session || saving.current) return;
     const parameters = ruleParameters(draft);
     if (
       draft.type === "price_move" &&
@@ -423,22 +638,42 @@ function App() {
       setRuleError("请至少填写一个涨跌阈值。");
       return;
     }
+    const previous = editing ? ruleParameters(draftFromRule(editing)) : null;
+    const conditionsChanged =
+      !previous || !sameParameters(previous, parameters);
+    const isCvd = draft.type === "cvd_divergence";
+    const enabling = draft.enabled && editing?.lifecycle === "paused";
+    if (isCvd && (conditionsChanged || enabling)) {
+      const item = statusFor(cvdState, draft.market_id, draft.cvd_interval);
+      if (
+        !cvdState.snapshot ||
+        cvdState.error ||
+        cvdState.snapshot.mode === "off" ||
+        !item?.supported ||
+        !item.directions.includes(draft.cvd_direction)
+      ) {
+        setRuleError("此币种、周期和方向当前不可保存，请检查 CVD 数据状态。");
+        return;
+      }
+    }
+    saving.current = true;
     setBusy(true);
     setRuleError("");
+    setRuleFields({});
     try {
-      const name = generatedRuleName(draft, markets);
+      const name =
+        (isCvd ? draft.cvd_name.trim() : "") ||
+        generatedRuleName(draft, markets);
       if (editing) {
-        const previous = ruleParameters(draftFromRule(editing));
-        const conditionsChanged =
-          Object.keys(parameters).some(
-            (key) => parameters[key] !== previous[key],
-          ) || Object.keys(previous).length !== Object.keys(parameters).length;
         const changes = {
           ...(name !== editing.name ? { name } : {}),
           ...(draft.delivery_mode !== editing.delivery_mode
             ? { delivery_mode: draft.delivery_mode }
             : {}),
           ...(conditionsChanged ? { parameters } : {}),
+          ...(isCvd && draft.enabled !== (editing.lifecycle === "active")
+            ? { enabled: draft.enabled }
+            : {}),
         };
         if (!Object.keys(changes).length) {
           setModal(null);
@@ -466,7 +701,7 @@ function App() {
               type: draft.type,
               parameters,
               delivery_mode: draft.delivery_mode,
-              enabled: true,
+              enabled: isCvd ? draft.enabled : true,
             }),
           },
           session.csrf_token,
@@ -476,22 +711,46 @@ function App() {
       await reload();
       notify(editing ? "规则已保存" : "规则已创建");
     } catch (cause) {
-      if (
+      if (cause instanceof ApiError && cause.status === 401) {
+        resetSession();
+      } else if (
         editing &&
         cause instanceof ApiError &&
-        (cause.status === 409 || cause.status === 404)
+        cause.code === "version_conflict"
       ) {
-        await reload();
-        setModal(null);
-        setError(
-          cause.status === 404
-            ? "该规则已被删除。"
-            : "规则状态已变化，列表已刷新。请重新打开规则并确认修改。",
-        );
+        try {
+          const latest = await request<Rule>(
+            `/rules/${encodeURIComponent(editing.id)}`,
+          );
+          const before = draftFromRule(editing);
+          const fresh = draftFromRule(latest);
+          setDraft((current) => {
+            const changed = Object.entries(current).filter(
+              ([key, value]) => value !== before[key as keyof Draft],
+            );
+            return { ...fresh, ...Object.fromEntries(changed) };
+          });
+          setEditing(latest);
+          setRules((current) =>
+            current.map((item) => (item.id === latest.id ? latest : item)),
+          );
+          setConflict(true);
+        } catch (refreshError) {
+          if (refreshError instanceof ApiError && refreshError.status === 401)
+            resetSession();
+          else
+            setRuleError(
+              refreshError instanceof Error
+                ? refreshError.message
+                : "无法读取最新规则，请重试。",
+            );
+        }
       } else {
         setRuleError(cause instanceof Error ? cause.message : "保存失败");
+        if (cause instanceof ApiError) setRuleFields(cause.fields ?? {});
       }
     } finally {
+      saving.current = false;
       setBusy(false);
     }
   };
@@ -595,9 +854,7 @@ function App() {
         session.csrf_token,
       );
       await reload();
-      const detail = await request<Event>(`/events/${result.event_id}`);
-      setSelectedEvent(detail);
-      setModal("event");
+      openEvent(result.event_id);
       notify("测试通知已进入发送队列");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "通知测试失败");
@@ -605,15 +862,23 @@ function App() {
       setTestBusy("");
     }
   };
-  const openEvent = async (item: Event) => {
-    try {
-      const detail = await request<Event>(`/events/${item.id}`);
-      setSelectedEvent(detail);
-      setModal("event");
-      history.replaceState(null, "", `#event=${encodeURIComponent(item.id)}`);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "事件不存在");
-    }
+  const openEvent = (id: string) => {
+    setModal(null);
+    setSelectedEvent(null);
+    setEventError("");
+    setEventId(id);
+    history.pushState(
+      { workbenchEvent: true },
+      "",
+      `/#event=${encodeURIComponent(id)}`,
+    );
+  };
+  const closeEvent = () => {
+    setEventId(null);
+    setSelectedEvent(null);
+    setEventError("");
+    if (history.state?.workbenchEvent) history.back();
+    else history.replaceState(null, "", "/");
   };
   const logout = async () => {
     if (!session || loggingOut) return;
@@ -629,10 +894,7 @@ function App() {
     } finally {
       setLoggingOut(false);
     }
-    clearDeleteTimers();
-    setPendingDeletes([]);
-    refreshSequence.current++;
-    setSession(null);
+    resetSession();
   };
   const filteredRules = useMemo(
     () =>
@@ -670,6 +932,7 @@ function App() {
   if (!session)
     return (
       <Login
+        returningToEvent={Boolean(eventId)}
         onLogin={(value) => {
           setSession(value);
           void reload();
@@ -708,6 +971,12 @@ function App() {
             onClick={() => setView("health")}
             icon={<Activity size={18} />}
             label="行情与通知"
+          />
+          <NavButton
+            active={view === "cvd-health"}
+            onClick={() => setView("cvd-health")}
+            icon={<Database size={18} />}
+            label="CVD 数据健康"
           />
         </nav>
         <div className="sidebar-bottom">
@@ -757,11 +1026,17 @@ function App() {
             <RefreshCw size={17} />
           </button>
         </header>
-        {error && (
+        {(error || workspaceError) && (
           <div className="error-banner" role="alert">
             <CircleHelp size={17} />
-            <span>{error}</span>
-            <button aria-label="关闭提示" onClick={() => setError("")}>
+            <span>{error || workspaceError}</span>
+            <button
+              aria-label="关闭提示"
+              onClick={() => {
+                if (error) setError("");
+                else setWorkspaceError("");
+              }}
+            >
               <X size={16} />
             </button>
           </div>
@@ -777,7 +1052,7 @@ function App() {
                     实时行情
                   </span>
                 </div>
-                <p>管理价格提醒，查看正在监控的市场状态。</p>
+                <p>管理价格与 CVD 背离提醒。</p>
               </div>
               <button className="primary-button" onClick={() => openCreate()}>
                 <Plus size={17} />
@@ -785,6 +1060,9 @@ function App() {
               </button>
             </div>
             <MarketStrip markets={markets} health={health} prices={prices} />
+            {rules.some((rule) => rule.type === "cvd_divergence") && (
+              <CvdModeNotice state={cvdState} />
+            )}
             <section className="content-panel rules-panel">
               <div className="panel-heading">
                 <div>
@@ -821,6 +1099,7 @@ function App() {
                       ["", "全部类型"],
                       ["price_level", "到价提醒"],
                       ["price_move", "急涨急跌"],
+                      ["cvd_divergence", "CVD 背离"],
                     ]}
                   />
                   <FilterSelect
@@ -856,6 +1135,7 @@ function App() {
                         key={rule.id}
                         rule={rule}
                         markets={markets}
+                        cvdState={cvdState}
                         onEdit={() => openEdit(rule)}
                         onCopy={() => openCreate(rule)}
                         onToggle={() => void toggleRule(rule)}
@@ -865,7 +1145,12 @@ function App() {
                     ))}
                   </tbody>
                 </table>
-                {filteredRules.length === 0 && (
+                {workspaceLoading && (
+                  <p className="status-placeholder" role="status">
+                    正在读取规则…
+                  </p>
+                )}
+                {!workspaceLoading && filteredRules.length === 0 && (
                   <EmptyState
                     title="没有匹配的规则"
                     detail="调整筛选条件，或创建一条新规则。"
@@ -882,7 +1167,7 @@ function App() {
                 )}
               </div>
               <div className="panel-foot">
-                <span>仅监控 Binance USDT 线性永续最新成交价</span>
+                <span>价格基准 · Binance USDT 线性永续</span>
                 <button className="quiet-button" onClick={() => void reload()}>
                   <RefreshCw size={14} />
                   刷新数据
@@ -899,7 +1184,28 @@ function App() {
           <EventsPage
             events={events}
             markets={markets}
-            onOpen={(item) => void openEvent(item)}
+            loading={workspaceLoading || eventPageLoading}
+            onPageChange={(page) => {
+              eventPageRequest.current = page;
+              setEventPageLoading(true);
+              window.scrollTo(0, 0);
+              void reload();
+            }}
+            onOpen={(item) => openEvent(item.id)}
+            onRefresh={() => void reload()}
+          />
+        )}
+        {view === "cvd-health" && (
+          <CvdHealthPage
+            state={cvdState}
+            priceAvailable={(market) =>
+              health.some(
+                (item) =>
+                  item.market_id === market &&
+                  item.ws_connected &&
+                  ["live", "stale"].includes(item.status),
+              )
+            }
             onRefresh={() => void reload()}
           />
         )}
@@ -932,32 +1238,83 @@ function App() {
           icon={<Activity size={19} />}
           label="行情"
         />
+        <NavButton
+          active={view === "cvd-health"}
+          onClick={() => setView("cvd-health")}
+          icon={<Database size={19} />}
+          label="CVD 健康"
+        />
       </nav>
       {modal === "rule" && (
         <RuleModal
           draft={draft}
-          setDraft={setDraft}
+          setDraft={setRuleDraft}
           markets={markets}
+          cvdState={cvdState}
           supported={supported}
           editing={editing}
           busy={busy}
           error={ruleError}
+          fields={ruleFields}
+          conflict={conflict}
           onClose={() => {
             if (!busy) setModal(null);
           }}
           onSave={(event) => void saveRule(event)}
         />
       )}
-      {modal === "event" && selectedEvent && (
-        <EventModal
-          event={selectedEvent}
-          markets={markets}
-          onClose={() => {
-            setModal(null);
-            history.replaceState(null, "", location.pathname + location.search);
-          }}
-        />
-      )}
+      {eventId &&
+        (selectedEvent?.id === eventId ? (
+          <EventModal
+            key={eventId}
+            event={selectedEvent}
+            markets={markets}
+            onClose={closeEvent}
+            refreshError={eventError}
+          />
+        ) : (
+          <div className="modal-backdrop">
+            <section
+              className="event-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="event-modal-title"
+              onKeyDown={(event) => dialogKeys(event, closeEvent)}
+            >
+              <header className="modal-header">
+                <h2 id="event-modal-title">事件详情</h2>
+                <button
+                  type="button"
+                  className="icon-button"
+                  autoFocus
+                  aria-label="关闭"
+                  onClick={closeEvent}
+                >
+                  <X size={19} />
+                </button>
+              </header>
+              <div className="event-modal-body">
+                {eventError ? (
+                  <p className="form-error" role="alert">
+                    {eventError}
+                  </p>
+                ) : (
+                  <p role="status">正在读取事件证据…</p>
+                )}
+              </div>
+              {eventError && (
+                <footer className="modal-footer">
+                  <button
+                    className="secondary-button"
+                    onClick={() => setEventRefresh((current) => current + 1)}
+                  >
+                    重新读取
+                  </button>
+                </footer>
+              )}
+            </section>
+          </div>
+        ))}
       {(toast || pendingDeletes.length > 0) && (
         <div className="toast-stack">
           {toast && (
@@ -1105,7 +1462,13 @@ function NavButton({
     </button>
   );
 }
-function Login({ onLogin }: { onLogin: (session: Session) => void }) {
+function Login({
+  onLogin,
+  returningToEvent,
+}: {
+  onLogin: (session: Session) => void;
+  returningToEvent: boolean;
+}) {
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1139,7 +1502,11 @@ function Login({ onLogin }: { onLogin: (session: Session) => void }) {
           <ShieldCheck size={23} />
         </div>
         <h1>登录工作台</h1>
-        <p>登录后管理规则并查看行情状态。</p>
+        <p>
+          {returningToEvent
+            ? "登录后将打开通知对应的事件。"
+            : "登录后管理规则并查看行情状态。"}
+        </p>
         <form onSubmit={(event) => void submit(event)}>
           <label className="form-field">
             用户名
@@ -1285,6 +1652,8 @@ function FilterSelect({
   );
 }
 function ruleConditionLabel({ type, parameters }: Rule) {
+  if (type === "cvd_divergence")
+    return `${parameters.interval} · ${directionNames[parameters.direction]}`;
   if (type === "price_level") {
     if (parameters.direction === "enter_range") {
       return `进入 ${numberLabel(String(parameters.lower))}–${numberLabel(String(parameters.upper))}`;
@@ -1300,6 +1669,7 @@ function ruleConditionLabel({ type, parameters }: Rule) {
 function RuleRow({
   rule,
   markets,
+  cvdState,
   onEdit,
   onCopy,
   onToggle,
@@ -1308,6 +1678,7 @@ function RuleRow({
 }: {
   rule: Rule;
   markets: Market[];
+  cvdState: CvdStatusState;
   onEdit: () => void;
   onCopy: () => void;
   onToggle: () => void;
@@ -1315,11 +1686,22 @@ function RuleRow({
   onDelete: () => void;
 }) {
   const coin = coinOf(rule.market_id, markets);
-  const params = rule.parameters;
+  const isCvd = rule.type === "cvd_divergence";
+  const cannotResume =
+    isCvd &&
+    rule.lifecycle === "paused" &&
+    (cvdState.snapshot?.mode === "off" ||
+      cvdState.snapshot?.items.some(
+        (item) =>
+          item.market_id === rule.market_id &&
+          item.interval === rule.parameters.interval &&
+          (!item.supported ||
+            !item.directions.includes(rule.parameters.direction)),
+      ));
   const status =
     rule.lifecycle === "active" ? rule.monitor_status : rule.lifecycle;
   return (
-    <tr>
+    <tr className={isCvd ? "cvd-rule-row" : undefined}>
       <td>
         <div className="rule-name">
           <span className="type-mark">
@@ -1331,7 +1713,13 @@ function RuleRow({
           </span>
           <div>
             <strong>{rule.name}</strong>
-            <span>{rule.type === "price_level" ? "到价提醒" : "急涨急跌"}</span>
+            <span>
+              {isCvd
+                ? "CVD 背离"
+                : rule.type === "price_level"
+                  ? "到价提醒"
+                  : "急涨急跌"}
+            </span>
           </div>
         </div>
       </td>
@@ -1348,12 +1736,21 @@ function RuleRow({
         <span className="condition-text">{ruleConditionLabel(rule)}</span>
         {rule.type === "price_level" && (
           <span className="condition-frequency">
-            {params.repeat === true ? "重复提醒" : "仅提醒一次"}
+            {rule.parameters.repeat === true ? "重复提醒" : "仅提醒一次"}
           </span>
         )}
       </td>
       <td>
-        <StatusPill value={status} reason={rule.monitor_reason} />
+        {isCvd ? (
+          <CvdRuleStatus
+            state={cvdState}
+            marketId={rule.market_id}
+            parameters={rule.parameters}
+            lifecycle={rule.lifecycle}
+          />
+        ) : (
+          <StatusPill value={status} reason={rule.monitor_reason} />
+        )}
       </td>
       <td>
         <span className={`delivery-mode ${rule.delivery_mode}`}>
@@ -1390,7 +1787,7 @@ function RuleRow({
                   : `恢复 ${rule.name}`
               }
               onClick={onToggle}
-              disabled={changing}
+              disabled={changing || cannotResume}
             >
               {rule.lifecycle === "active" ? (
                 <span className="pause-glyph">Ⅱ</span>
@@ -1457,23 +1854,28 @@ function EmptyState({
   );
 }
 function EventsPage({
-  events,
+  events: { items, page, total, limit },
   markets,
+  loading,
+  onPageChange,
   onOpen,
   onRefresh,
 }: {
-  events: Event[];
+  events: Page<Event>;
   markets: Market[];
+  loading: boolean;
+  onPageChange: (page: number) => void;
   onOpen: (event: Event) => void;
   onRefresh: () => void;
 }) {
+  const last = Math.max(1, Math.ceil(total / limit));
   return (
     <section className="page-wrap">
       <div className="page-heading">
         <div>
           <div className="heading-line">
             <h1>触发事件</h1>
-            <span className="count-badge">{events.length}</span>
+            <span className="count-badge">{total}</span>
           </div>
           <p>查看触发证据与通知投递状态。</p>
         </div>
@@ -1489,9 +1891,13 @@ function EventsPage({
             <span className="result-count">按发生时间倒序</span>
           </div>
         </div>
-        {events.length ? (
+        {loading ? (
+          <p className="status-placeholder" role="status">
+            正在读取事件…
+          </p>
+        ) : items.length ? (
           <div className="event-list">
-            {events.map((item) => (
+            {items.map((item) => (
               <button
                 className="event-row"
                 key={item.id}
@@ -1527,8 +1933,32 @@ function EventsPage({
           />
         )}
         <div className="panel-foot">
-          <span>{events.length} 条事件</span>
-          <span>通知状态每 15 秒更新</span>
+          <span>{total} 条事件</span>
+          {last > 1 ? (
+            <nav className="event-pagination" aria-label="事件分页">
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={loading || page === 1}
+                onClick={() => onPageChange(page - 1)}
+              >
+                上一页
+              </button>
+              <span>
+                {page} / {last}
+              </span>
+              <button
+                type="button"
+                className="quiet-button"
+                disabled={loading || page === last}
+                onClick={() => onPageChange(page + 1)}
+              >
+                下一页
+              </button>
+            </nav>
+          ) : (
+            <span>通知状态每 15 秒更新</span>
+          )}
         </div>
       </section>
     </section>
@@ -1689,9 +2119,12 @@ function RuleModal({
   setDraft,
   markets,
   supported,
+  cvdState,
   editing,
   busy,
   error,
+  fields,
+  conflict,
   onClose,
   onSave,
 }: {
@@ -1699,14 +2132,31 @@ function RuleModal({
   setDraft: React.Dispatch<React.SetStateAction<Draft>>;
   markets: Market[];
   supported: Market[];
+  cvdState: CvdStatusState;
   editing: Rule | null;
   busy: boolean;
   error: string;
+  fields: Record<string, string>;
+  conflict: boolean;
   onClose: () => void;
   onSave: (event: React.FormEvent) => void;
 }) {
-  const update = (key: keyof Draft, value: string | boolean) =>
+  const update = <K extends keyof Draft>(key: K, value: Draft[K]) =>
     setDraft((current) => ({ ...current, [key]: value }));
+  const isCvd = draft.type === "cvd_divergence";
+  const item = statusFor(cvdState, draft.market_id, draft.cvd_interval);
+  const cvdChanged =
+    editing?.type !== "cvd_divergence" ||
+    editing.parameters.interval !== draft.cvd_interval ||
+    editing.parameters.direction !== draft.cvd_direction ||
+    (editing.lifecycle === "paused" && draft.enabled);
+  const cvdCanSave =
+    !cvdChanged ||
+    (Boolean(
+      item?.supported && item.directions.includes(draft.cvd_direction),
+    ) &&
+      cvdState.snapshot?.mode !== "off" &&
+      !cvdState.error);
   const coin = coinOf(draft.market_id, markets);
   const availableCoins = markets.filter(
     (market, index, all) =>
@@ -1714,8 +2164,9 @@ function RuleModal({
   );
   const generatedName = generatedRuleName(draft, markets);
   const frequency = draft.repeat ? "时提醒，可重复触发" : "时提醒一次";
-  const preview =
-    draft.type === "price_level"
+  const preview = isCvd
+    ? `${coin} ${draft.cvd_interval} ${directionNames[draft.cvd_direction]}。候选收盘后等待 ${waits[draft.cvd_interval]}，两根 K 线收盘并通过数据校验后确认。`
+    : draft.type === "price_level"
       ? draft.direction === "enter_range"
         ? `${coin} 成交进入 ${draft.lower || "…"}–${draft.upper || "…"} USDT ${frequency}`
         : `${coin} 最新成交价${directionLabel(draft.direction)} ${draft.target_price || "…"} USDT ${frequency}`
@@ -1728,10 +2179,11 @@ function RuleModal({
       }}
     >
       <section
-        className="rule-modal"
+        className={`rule-modal ${isCvd ? "cvd-editor" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="rule-modal-title"
+        onKeyDown={(event) => dialogKeys(event, onClose)}
       >
         <header className="modal-header">
           <div>
@@ -1745,7 +2197,13 @@ function RuleModal({
           </button>
         </header>
         <form onSubmit={onSave}>
-          <div className="modal-body">
+          <fieldset className="modal-body modal-fields" disabled={busy}>
+            {conflict && editing && (
+              <div className="cvd-notice cvd-warning" role="alert">
+                规则已更新到 v{editing.version}
+                。已保留你修改的字段，其余字段已刷新。请核对后确认保存。
+              </div>
+            )}
             <div className="form-grid">
               <label className="form-field">
                 币种
@@ -1765,12 +2223,11 @@ function RuleModal({
                     <option
                       key={market.id}
                       value={market.coin}
-                      disabled={market.availability !== "supported"}
+                      disabled={!isCvd && market.availability !== "supported"}
                     >
-                      {market.coin} ·{" "}
-                      {market.availability === "supported"
-                        ? "可用"
-                        : (market.reason ?? "不可用")}
+                      {isCvd
+                        ? `${market.coin} · Binance 永续`
+                        : `${market.coin} · ${market.availability === "supported" ? "可用" : (market.reason ?? "不可用")}`}
                     </option>
                   ))}
                 </select>
@@ -1779,18 +2236,46 @@ function RuleModal({
                 规则类型
                 <select
                   value={draft.type}
-                  onChange={(event) => update("type", event.target.value)}
+                  onChange={(event) => {
+                    const type = event.target.value as Draft["type"];
+                    const market = markets.find(
+                      (candidate) => candidate.id === draft.market_id,
+                    );
+                    if (
+                      type !== "cvd_divergence" &&
+                      market?.availability !== "supported"
+                    ) {
+                      setDraft((current) => ({
+                        ...current,
+                        type,
+                        market_id: supported[0]?.id ?? "",
+                      }));
+                    } else update("type", type);
+                  }}
                   disabled={Boolean(editing)}
                 >
                   <option value="price_level">到价提醒</option>
                   <option value="price_move">急涨急跌</option>
+                  <option value="cvd_divergence">CVD 背离</option>
                 </select>
               </label>
             </div>
-            <div className="generated-name">
-              <span>自动生成的规则名称</span>
-              <strong>{generatedName}</strong>
-            </div>
+            {isCvd ? (
+              <CvdRuleFields
+                value={draft}
+                cvdState={cvdState}
+                generatedName={generatedName}
+                fields={fields}
+                onChange={(changes) =>
+                  setDraft((current) => ({ ...current, ...changes }))
+                }
+              />
+            ) : (
+              <div className="generated-name">
+                <span>自动生成的规则名称</span>
+                <strong>{generatedName}</strong>
+              </div>
+            )}
             {draft.type === "price_level" ? (
               <>
                 <fieldset className="form-group">
@@ -1903,7 +2388,7 @@ function RuleModal({
                   </span>
                 </label>
               </>
-            ) : (
+            ) : draft.type === "price_move" ? (
               <>
                 <div className="form-grid">
                   <label className="form-field">
@@ -1961,7 +2446,7 @@ function RuleModal({
                   至少设置一个方向。按滚动窗口内的最低价和最高价计算涨跌幅。
                 </span>
               </>
-            )}
+            ) : null}
             <fieldset className="form-group">
               <legend>通知方式</legend>
               <div className="choice-row mode-choices">
@@ -1980,20 +2465,29 @@ function RuleModal({
               </div>
             </fieldset>
             <div className="natural-preview">
-              <span>提醒条件</span>
+              <span>{isCvd ? "预计确认等待" : "提醒条件"}</span>
               <p>{preview}</p>
             </div>
-            {supported.length === 0 && (
+            {!isCvd && supported.length === 0 && (
               <div className="form-error">
                 当前没有可配置的盘口，请先检查行情健康状态。
               </div>
             )}
             {error && (
-              <p className="form-error" role="alert">
-                {error}
-              </p>
+              <div className="form-error" role="alert">
+                <p>{error}</p>
+                {Object.keys(fields).length > 0 && (
+                  <p>
+                    请检查{" "}
+                    {Object.keys(fields)
+                      .map((field) => fieldNames[field] ?? field)
+                      .join("、")}
+                    。
+                  </p>
+                )}
+              </div>
             )}
-          </div>
+          </fieldset>
           <footer className="modal-footer">
             <button
               type="button"
@@ -2005,9 +2499,15 @@ function RuleModal({
             </button>
             <button
               className="primary-button"
-              disabled={busy || supported.length === 0}
+              disabled={busy || (isCvd ? !cvdCanSave : supported.length === 0)}
             >
-              {busy ? "保存中…" : editing ? "保存修改" : "创建规则"}
+              {busy
+                ? "保存中…"
+                : conflict
+                  ? "确认并保存"
+                  : editing
+                    ? "保存修改"
+                    : "创建规则"}
             </button>
           </footer>
         </form>
@@ -2043,12 +2543,19 @@ function EventModal({
   event,
   markets,
   onClose,
+  refreshError,
 }: {
   event: Event;
   markets: Market[];
   onClose: () => void;
+  refreshError: string;
 }) {
-  const evidence = event.evidence ?? {};
+  const cvd = event.evidence?.kind === "cvd_divergence" ? event.evidence : null;
+  const evidence =
+    event.evidence?.kind === "price_level" ||
+    event.evidence?.kind === "price_move"
+      ? event.evidence
+      : null;
   const snapshot = event.rule_snapshot;
   return (
     <div
@@ -2058,91 +2565,115 @@ function EventModal({
       }}
     >
       <section
-        className="event-modal"
+        className={`event-modal ${cvd ? "cvd-event-modal" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="event-modal-title"
+        onKeyDown={(keyboardEvent) => dialogKeys(keyboardEvent, onClose)}
       >
         <header className="modal-header">
           <div>
             <span className="modal-kicker">
-              {event.kind === "notification_test" ? "通知测试" : "行情触发"} ·{" "}
-              {date(event.occurred_at)}
+              {cvd
+                ? "CVD 背离证据"
+                : `${event.kind === "notification_test" ? "通知测试" : "行情触发"} · ${date(event.occurred_at)}`}
             </span>
             <h2 id="event-modal-title">{event.title}</h2>
           </div>
-          <button className="icon-button" onClick={onClose} aria-label="关闭">
+          <button
+            className="icon-button"
+            autoFocus
+            onClick={onClose}
+            aria-label="关闭"
+          >
             <X size={19} />
           </button>
         </header>
         <div className="event-modal-body">
-          <section className="detail-section">
-            <h3>触发证据</h3>
-            {event.kind === "notification_test" ? (
-              <p className="detail-muted">
-                该事件由测试通知请求产生，没有行情触发证据。
-              </p>
-            ) : evidence.kind === "price_move" ? (
-              <div className="evidence-grid">
-                <Evidence
-                  label="滚动基准"
-                  value={money(
-                    (evidence.reference as Record<string, unknown> | undefined)
-                      ?.price,
-                  )}
-                />
-                <Evidence
-                  label="触发成交"
-                  value={money(
-                    (evidence.current as Record<string, unknown> | undefined)
-                      ?.price,
-                  )}
-                />
-                <Evidence
-                  label="观察涨跌幅"
-                  value={`${evidence.direction === "down" ? "−" : "+"}${money(evidence.observed_pct, 2)}%`}
-                />
-                <Evidence
-                  label="滚动窗口"
-                  value={`${evidence.window_seconds} 秒`}
-                />
-              </div>
-            ) : (
-              <div className="evidence-grid">
-                <Evidence
-                  label="前一笔成交"
-                  value={money(
-                    (
-                      evidence.previous as
-                        | Record<string, unknown>
-                        | null
-                        | undefined
-                    )?.price,
-                  )}
-                />
-                <Evidence
-                  label="触发成交"
-                  value={money(
-                    (evidence.current as Record<string, unknown> | undefined)
-                      ?.price,
-                  )}
-                />
-                <Evidence
-                  label="触发方向"
-                  value={directionLabel(evidence.direction)}
-                />
-                <Evidence
-                  label="成交时间"
-                  value={date(
-                    String(
+          {refreshError && (
+            <p className="form-error" role="alert">
+              更新事件失败 · {refreshError}
+            </p>
+          )}
+          {cvd ? (
+            <CvdEvidence evidence={cvd} revised={event.data_revised} />
+          ) : (
+            <section className="detail-section">
+              <h3>触发证据</h3>
+              {event.kind === "notification_test" ? (
+                <p className="detail-muted">
+                  该事件由测试通知请求产生，没有行情触发证据。
+                </p>
+              ) : evidence?.kind === "price_move" ? (
+                <div className="evidence-grid">
+                  <Evidence
+                    label="滚动基准"
+                    value={money(
+                      (
+                        evidence.reference as
+                          | Record<string, unknown>
+                          | undefined
+                      )?.price,
+                    )}
+                  />
+                  <Evidence
+                    label="触发成交"
+                    value={money(
                       (evidence.current as Record<string, unknown> | undefined)
-                        ?.traded_at ?? "",
-                    ),
-                  )}
-                />
-              </div>
-            )}
-          </section>
+                        ?.price,
+                    )}
+                  />
+                  <Evidence
+                    label="观察涨跌幅"
+                    value={`${evidence.direction === "down" ? "−" : "+"}${money(evidence.observed_pct, 2)}%`}
+                  />
+                  <Evidence
+                    label="滚动窗口"
+                    value={`${evidence.window_seconds} 秒`}
+                  />
+                </div>
+              ) : evidence ? (
+                <div className="evidence-grid">
+                  <Evidence
+                    label="前一笔成交"
+                    value={money(
+                      (
+                        evidence.previous as
+                          | Record<string, unknown>
+                          | null
+                          | undefined
+                      )?.price,
+                    )}
+                  />
+                  <Evidence
+                    label="触发成交"
+                    value={money(
+                      (evidence.current as Record<string, unknown> | undefined)
+                        ?.price,
+                    )}
+                  />
+                  <Evidence
+                    label="触发方向"
+                    value={directionLabel(evidence.direction)}
+                  />
+                  <Evidence
+                    label="成交时间"
+                    value={date(
+                      String(
+                        (
+                          evidence.current as
+                            | Record<string, unknown>
+                            | undefined
+                        )?.traded_at ?? "",
+                      ),
+                    )}
+                  />
+                </div>
+              ) : (
+                <p className="detail-muted">此事件没有触发证据。</p>
+              )}
+            </section>
+          )}
           <section className="detail-section">
             <h3>规则快照</h3>
             {snapshot ? (
@@ -2173,8 +2704,7 @@ function EventModal({
                   <div>
                     <span>提醒频率</span>
                     <strong>
-                      {(snapshot.parameters as Rule["parameters"] | undefined)
-                        ?.repeat === true
+                      {snapshot.parameters.repeat === true
                         ? "重复提醒"
                         : "仅提醒一次"}
                     </strong>
@@ -2182,7 +2712,11 @@ function EventModal({
                 )}
                 <div className="snapshot-condition">
                   <span>触发配置</span>
-                  <strong>{JSON.stringify(snapshot.parameters ?? {})}</strong>
+                  <strong>
+                    {snapshot.type === "cvd_divergence"
+                      ? `${snapshot.parameters.interval} · ${directionNames[snapshot.parameters.direction]}`
+                      : JSON.stringify(snapshot.parameters)}
+                  </strong>
                 </div>
               </div>
             ) : (
@@ -2246,21 +2780,13 @@ function EventModal({
           </div>
         </div>
         <footer className="modal-footer">
-          <button className="secondary-button" onClick={onClose}>
-            返回工作台
-          </button>
-          <button
-            className="primary-button"
-            onClick={() => {
-              onClose();
-              history.replaceState(
-                null,
-                "",
-                `${location.pathname}${location.search}`,
-              );
-            }}
-          >
-            完成查看
+          {!cvd && (
+            <button className="secondary-button" onClick={onClose}>
+              返回工作台
+            </button>
+          )}
+          <button className="primary-button" onClick={onClose}>
+            {cvd ? "返回事件" : "完成查看"}
           </button>
         </footer>
       </section>
